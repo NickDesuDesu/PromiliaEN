@@ -5,5 +5,6 @@
 //! operation runs from this crate alone, without the old application,
 //! Node.js, or Python.
 
+pub mod codec;
 pub mod config;
 pub mod package;

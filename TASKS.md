@@ -6,8 +6,6 @@ Build each capability in Rust. The acceptance criteria describe observable behav
 
 ## To do
 
-- [ ] **T-004 — Decode wrapped package data.** Implement the supported package codec in Rust.
-      **Done when** deterministic synthetic data decodes to the expected bytes and an optional local comparison covers a real archive.
 - [ ] **T-005 — Read pools and language tables.** Support VString pools, the LRGB1001 index, and per-language tables.
       **Done when** synthetic fixtures verify the language selection, offsets, and decoded strings, including a malformed input case.
 - [ ] **T-006 — Extract catalog rows.** Export table, shared, and startup rows using the documented keys, occurrence handling, and CSV encoding.
@@ -48,6 +46,9 @@ Build each capability in Rust. The acceptance criteria describe observable behav
 - [x] **T-003 — Read packages and manifests.** `src/package.rs` parses the 2.3.1 `OOY` manifest shared by `raw_*` and `default_package`, resolves a package's newest manifest and its pack folders, and reads a bundle's declared byte range while checking the pack size and bundle CRC-32.
       **Decisions:** One reader handles both pipelines: the record layout (assets 24 bytes, bundles 56, packs 48, pack names as two base-38 numbers) is identical, so the pipeline string only labels the package. A new manifest in `.res/<package>/ManifestFiles` beats `StreamingAssets/.res/<package>` at the same revision, and packs are searched in the update `BundleFiles` first and then the installed build. Every bundle range is validated at parse time, and a slice read re-checks the file size and CRC before returning bytes so a changed installation fails before any text is touched. Package names are restricted to letters, digits, and underscores to keep path joins inside the data folder.
       **Verified:** 28 synthetic tests cover a valid slice, multi-bundle packs, newest-manifest selection, base-layer fallback, out-of-range bundles, missing packs, truncated manifests and packs, checksum mismatches, unknown versions, and trailing bytes. The optional local test parses this machine's manifests (revision 3283940: `raw_base_package` 26 packs, `raw_streaming_package` 26,757, `default_package` 9,347 packs/402,779 bundles) and reports a skip when no game is configured.
+- [x] **T-004 — Decode wrapped package data.** `src/codec.rs` recovers the one-mebibyte XOR mask from a group of wrapped `.r` archives and decodes whole archives or absolute slices. Recovery reproduces the reference algorithm: per-slice peak histograms, unique sample alignment, a voted base block, and a single valid rotation schedule.
+      **Decisions:** Mask slices are recovered in chunks of eight, so histograms stay near 32 MB while every payload byte is visited once; the reference's 256 passes are mathematically identical but much slower. Tie-breaking (first maximum for the anchor and peaks, first-best shift) follows the reference so both tools decode the same bytes. No mask or key is stored: it is derived per wrapper group, and `decode_slice` rejects ranges inside the 4120-byte header.
+      **Verified:** A synthetic 4 MiB fixture with a self-describing rotation schedule recovers exactly the constructed mask and decodes to the expected plaintext and sub-slices, with error cases for empty samples, short or unwrapped files, and out-of-range slices. The optional local test reads the real 134 MB pool pack (staged baseline first, installed cache second), recovers the codec, and validates the pool header and its `vstring.bytes` identity string; it reports a skip when neither copy exists.
 
 ## Blocked
 
