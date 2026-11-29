@@ -37,9 +37,9 @@ Counts reported: rows, carried (remapped), changed, missing.
 
 ## Files
 
-- `strings.sample.csv` — test sample: first rows are real rows from a
-  PromiliaEN export (`table` kind), the rest are synthetic rows for the
-  other kinds. Regenerate with `python tools/make_sample.py`.
+- `strings.sample.csv` — synthetic test sample covering all four row kinds,
+  quoted cells, a CRLF cell, markup, and placeholders. The hashes are checked
+  by `tests/sample_catalog.rs`; update a hash whenever you edit a source cell.
 - `glossary.txt` — `source<TAB>target` term pairs, one per line, enforced
   by translation tooling (T-016).
 - `golden/` (git-ignored) — golden outputs captured from the reference

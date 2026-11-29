@@ -1,3 +1,0 @@
-pytest>=8.0
-# numpy  # T-004 codec recovery, only if pure Python proves too slow
-# cryptography  # T-012 UnityCN block codec (AES-128-ECB)

@@ -1,9 +1,3 @@
-# Python
-__pycache__/
-*.pyc
-.venv/
-.pytest_cache/
-
 # Reference implementation (old Rust + Node code) — local porting aid only
 reference/
 
@@ -22,16 +16,12 @@ tests/fixtures/*
 !tests/fixtures/README.md
 
 # Build and scratch
+target/
 build/
 tmp/
 
 # Editor / OS noise
 .vscode/
 .idea/
-node_modules/
 Thumbs.db
 Desktop.ini
-
-AGENTS.md
-README-SETUP.md
-TASKS.md

@@ -1,0 +1,114 @@
+# Starter kit for the PromiliaEN Rust rewrite
+
+Use this kit to start a fresh implementation of the Windows translation patcher in Rust. The first task creates the Cargo project. The old Rust and Node.js patcher in `reference/` helps contributors check file formats and compare results. Build and ship the new app independently.
+
+## What this kit contains
+
+| File | Role |
+|---|---|
+| `AGENTS.md` | Rust implementation, game-file safeguards, testing, and commit conventions |
+| `TASKS.md` | Ordered backlog with acceptance criteria for T-001 through T-017 |
+| `reference/` | Read-only snapshot of the old patcher, excluded from Git |
+| `config/game.local.json` | Local game path, excluded from Git |
+| `tools/README.md` | How to capture reference outputs and run the historical workers |
+| `data/README.md` | Combined and locale CSV formats and carryover rules |
+| `data/strings.sample.csv`, `tests/sample_catalog.rs` | Sample catalog and the Rust checks that keep its encoding and hashes truthful |
+| `scripts/check.ps1` | One-command Rust check: formatting, then the test suite |
+| `.gitignore` | Excludes local inputs, exports, and secrets |
+
+## Day 0 — one-time setup (about an hour)
+
+### 1. Install the toolchain
+
+- **DeepSeek Harness** (desktop app): download the Windows 64-bit build from
+  <https://www.deepseek.com/en/harness>. Configure the model under
+  **Settings → Models** with your DeepSeek API key
+  (from <https://platform.deepseek.com>).
+- Install stable Rust with Cargo and rustfmt using the Windows MSVC toolchain. Install Visual Studio C++ Build Tools with the Windows SDK for linking.
+- Node.js 24+ is needed only to run the historical workers for local comparisons.
+- Python and the reference app are not needed to build, test, or run the new patcher.
+
+### 2. Fill the empty repo
+
+1. Copy everything in this kit into your empty folder (the git repo). The kit
+   already contains `reference/` — the complete old Rust + Node.js patcher,
+   git-ignored — and `config/game.local.json` pointing at your game install,
+   so there is nothing else to copy or configure.
+2. From inside the repo:
+   ```powershell
+   git config core.autocrlf true
+   git add -A
+   git commit -m "Set up the PromiliaEN rewrite"
+   ```
+3. If the empty repo lives on GitHub, connect and push it:
+   ```powershell
+   git remote add origin <your-repo-url>
+   git push -u origin main
+   ```
+
+### 3. Game install (already configured)
+
+The kit ships `config/game.local.json` with the game root already set:
+
+```json
+{ "game_dir": "\\\\vmware-host\\Shared Folders\\YostarGames\\AZUPRO_JP" }
+```
+
+That folder contains `AzurPromiliaJP_Data/`, and agents resolve it
+automatically — nothing to type. If you ever move the game, edit that file
+or set `PROMILIAEN_GAME_DIR` in the environment (the env var wins).
+
+Read game files for testing. Live writes require a passing full suite and the backup-first apply pipeline. T-011 covers local key resolution and the optional `PROMILIAEN_UNITY_KEY` override.
+
+### 4. Point the harness at the repo
+
+Open DeepSeek Harness → **Choose workspace** → add this project folder →
+select it. The session composer stays disabled until a workspace is
+selected, so if you cannot type into a session, this step is the reason.
+
+### 5. Autonomy settings
+
+The Web UI asks before operations that require approval "under the active
+permission policy". Look for the permission/approval settings in the session
+or workspace settings and allow **file edits and command execution inside
+the workspace** without asking. Keep anything that reaches outside the
+workspace (network, git push, installs) behind approval — you want the agent
+writing code freely, not publishing freely. The plugins panel also ships
+experimental **Auto approval review**, **Subagents**, and **Agent teams**
+options if you want to go further later.
+
+This is a public-preview product that iterates quickly, so exact menu wording
+may differ. The kit is deliberately harness-agnostic: `AGENTS.md` +
+`TASKS.md` work with any agentic harness (Claude Code, Codex CLI, OpenCode,
+…), so you can switch later without touching the repo.
+
+### 6. First session — kickoff prompt (copy verbatim)
+
+```
+Read AGENTS.md, then TASKS.md. Follow the task protocol: take the top
+"To do" task, mark it "In progress", and work autonomously until its
+Definition of Done — tests green, committed, task moved to "Done" with
+decisions logged. Do not ask me questions; record decisions in TASKS.md
+instead. Continue with the next task until none remain or you are blocked.
+```
+
+Review completed work with `git log -p`. After T-001, run `powershell -File scripts/check.ps1` from the project root to check formatting and run the Rust tests.
+
+## Reviewing changes
+
+- Each finished task should include its tests and queue update. Write the commit subject as a short description of the change, such as `Keep translations when a game update moves a row`. Add a body if a reviewer needs to know why.
+- If a reference comparison fails, inspect the affected rows or bytes. Correct accidental differences. For an intentional fix, document the old failure and cover the expected result with a regression test.
+- Record blockers in the queue. Split a task if it repeatedly stalls. Once apply and restore are implemented, group manual in-game checks into a single pass.
+
+## Where GLM translations fit
+
+T-016 adds a Rust batch translation command. It processes blank translations, applies the glossary, and checks placeholders. Contributors can rerun it against their own catalogs.
+
+## Credits / sources
+
+- DeepSeek Harness product page (downloads, plugins, automation):
+  <https://www.deepseek.com/en/harness>
+- Harness repo (open source, AGENTS.md-based):
+  <https://github.com/deepseek-ai/deepseek-harness>
+- Quickstart (workspace setup, model config):
+  <https://deepseek-harness.github.io/deepseek-harness/en/guide/quickstart>

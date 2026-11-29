@@ -1,0 +1,13 @@
+﻿kind,table,id,field,key,source,source_sha256,translation
+table,guide,1001,,guide:1001,クエストを開始します。,cfc245fd9094ccd52c10f70c8cf6656f9010b975fb80fae90ec20b76bbe946f9,Start the quest.
+table,guide,1002,,guide:1002,"備考:「緊急」任务, 開始",91f1a75ceec7fba6db86003b89e2bc61c0cc9e4da9390d381eb7f62af35c4888,"Note: ""urgent"" quest, start"
+table,guide,1003,,guide:1003,終了する,272eb45f621077ba1b9faf234243724606c89d26daf38f54668b5748e385332c,
+table,guide,1004,,guide:1004,設定,0d8619aae051ae343ea983e969d29b7bd7a618eb1b25a6c87c133c5e3ee25264,設定
+shared,item,2002,name,shared:item:2002:1:name:jp,回復薬,16a90cb15bf8ee9bdd647e457c9513f8d4657fcfc13a9ce749b30b6e98c3b52e,Healing Potion
+shared,item,2003,desc,shared:item:2003:desc:jp,使用するとHPが回復する。,4a9569c187822bb16f7cb470552be36af954816d5f7e96dc6ecc84db99ef0717,
+startup,builtInLangString,9001,jp,startup:9001,ゲームを開始,6756df4d12e704e0546095cf7422c75742f98e9939782faba8bfa20a71b0fb01,Start game
+static_ui,ast_staticTextKeyConfig,news_tab_1,value,static_ui:news_tab_1,お知らせ,897af7996788d57640f5cf4270cbfbbc115ea8fd6bef3bd4d3de348a7abe9cef,News
+table,guide,1005,,guide:1005,"1行目
+2行目 <color=#ff0000>注意</color>",fefb8ee0494188631fae688b3a521afc725f1ef6df57f90a8a583fb962142700,"Line 1
+Line 2 <color=#ff0000>Warning</color>"
+table,guide,1006,,guide:1006,進捗 {0}%,d871d9a63832b2b7b64708d04b5c8b839ebba299ebd8166a30927c736ee7992a,Progress {0}%

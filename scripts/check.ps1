@@ -1,15 +1,16 @@
 # One-command check for the patcher repo.
 # Usage: powershell -File scripts\check.ps1   (from the repo root)
-# Creates .venv on first run, installs requirements, runs the full test suite.
+# Checks formatting with rustfmt, then runs the Rust test suite.
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
-if (-not (Test-Path ".venv")) {
-    python -m venv .venv
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    Write-Host "cargo was not found on PATH. Install Rust with rustfmt (see README-SETUP.md)." -ForegroundColor Red
+    exit 1
 }
-& .venv\Scripts\python -m pip install -q -r requirements.txt
+
+cargo fmt --all -- --check
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& .venv\Scripts\python -m pytest -q
+cargo test --locked
 exit $LASTEXITCODE

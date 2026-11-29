@@ -1,0 +1,56 @@
+# PromiliaEN work queue
+
+Follow [the project instructions](AGENTS.md). Pick the first available task, move it to **In progress**, and record the outcome and important decisions before committing. Keep the IDs here for tracking. Give the commit a subject that describes what changed, such as `Reject duplicate keys before updating a catalog`.
+
+Build each capability in Rust. The acceptance criteria describe observable behavior. Use local reference captures for comparison and document intentional differences with a focused regression test.
+
+## To do
+
+- [ ] **T-002 — Capture a local baseline.** Use the reference workers to capture an extraction and the local key self-test result under `data/golden/`. Record the game revision, options, and reproducible commands in `tools/README.md`. Keep captures and key material local.
+      **Done when** the captures can be reproduced from the same install and the ordinary Rust suite runs without them.
+- [ ] **T-003 — Read packages and manifests.** Locate and read bounded archive slices from manifest entries.
+      **Done when** synthetic archives return the expected slices and malformed offsets or truncated input return useful errors.
+- [ ] **T-004 — Decode wrapped package data.** Implement the supported package codec in Rust.
+      **Done when** deterministic synthetic data decodes to the expected bytes and an optional local comparison covers a real archive.
+- [ ] **T-005 — Read pools and language tables.** Support VString pools, the LRGB1001 index, and per-language tables.
+      **Done when** synthetic fixtures verify the language selection, offsets, and decoded strings, including a malformed input case.
+- [ ] **T-006 — Extract catalog rows.** Export table, shared, and startup rows using the documented keys, occurrence handling, and CSV encoding.
+      **Done when** synthetic inputs produce the expected keys, quoted cells, placeholders, and exact header.
+- [ ] **T-007 — Verify extraction through the CLI.** Provide a Rust `extract` command. Compare the output for the same revision and feature set against the local baseline. Include static UI in the comparison once T-013 lands.
+      **Done when** a fixture exercises the CLI on every run, the optional baseline check explains any skip, and each intentional difference has a regression case.
+- [ ] **T-008 — Validate translation catalogs.** Read both the eight-column combined catalog and the three-column locale file. Validate kinds and keys and report translated counts.
+      **Done when** tests exercise the production reader with the sample, all row kinds, blank and duplicate keys, and malformed headers.
+- [ ] **T-009 — Carry translations across updates.** Prefer a verified same-key match. For a moved key, require a verified source match in the same context with one agreed translation. Accept equivalent CRLF/LF source text.
+      **Done when** tests cover a moved ID, conflicting translations, stale hashes, changed text, and distinct new rows. Assert the output keys and the carried, remapped, changed, and missing counts.
+- [ ] **T-010 — Update a CSV from a fresh extraction.** Expose an `update` command that accepts a previous catalog and writes a new one with the T-009 decisions.
+      **Done when** a CLI test checks output and hand-calculated counts. Repeating an update preserves the translations and produces no duplicate keys.
+- [ ] **T-011 — Resolve the local UnityCN key.** Support the existing local key workflow and the optional `PROMILIAEN_UNITY_KEY` override in Rust. Keep key material out of logs.
+      **Done when** synthetic cases cover invalid inputs and the optional local self-test checks the result against the private baseline.
+- [ ] **T-012 — Read and rebuild supported Unity bundles.** Preserve the bundle format and codec settings used by the supported game revision.
+      **Done when** synthetic codec round trips run on every checkout and an optional local bundle can be rebuilt and reopened with its contents intact.
+- [ ] **T-013 — Extract and stage static UI text.** Read the Japanese static UI table, apply verified translations to a staging copy, and update its manifest and hash.
+      **Done when** reopening the staged bundle returns the expected translated values, unaffected entries still resolve, and static UI participates in the extraction comparison.
+- [ ] **T-014 — Back up and restore originals.** Store original bytes under `tmp/backup/` with paths, sizes, and SHA-256 hashes. Verify all affected files before restoring.
+      **Done when** staging tests demonstrate byte-exact recovery and a failed preflight preserves the backup and every destination.
+- [ ] **T-015 — Apply translations through staging.** Build patched outputs under `build/`, verify them, and use the backup-first workflow for installation.
+      **Done when** an end-to-end test installs into a staging copy, exercises recovery from an interrupted install, and restores every original byte.
+- [ ] **T-016 — Prepare a release.** Add `scripts/release.ps1` to run the full checks, tag the tested version, and push the tag.
+      **Done when** dry-run mode works from a clean checkout without creating or pushing a tag.
+
+## In progress
+
+(none)
+
+## Done
+
+- [x] **T-001 — Set up the Rust project.** Root Cargo package `promiliaen` with a library and CLI. `src/config.rs` resolves the game folder from `PROMILIAEN_GAME_DIR`, then `game_dir` in `config/game.local.json`, and reports an actionable error naming both sources. `promiliaen doctor` prints the resolved folder, its source, and the `AzurPromiliaJP_Data` path, and fails before any work when the layout is wrong. `scripts/check.ps1` now runs `cargo fmt --all -- --check` then `cargo test --locked`; `requirements.txt` and the Python runner are retired.
+      **Decisions:** The checkout had no `data/strings.sample.csv` or `tests/test_csv_catalog.py`, so the sample and its assertions were rebuilt in Rust (`tests/sample_catalog.rs`) from `data/README.md`; its rows are synthetic so no game text enters Git, and the test verifies BOM + CRLF, the exact header, key grammar, hashes, quoting, and the translated count. `AGENTS.md`, `README-SETUP.md`, and `TASKS.md` were listed in `.gitignore`, which would have kept this queue update out of commits; those rules were removed and the files are now tracked. The CLI is hand-written instead of adding an argument-parser dependency. The config file is read relative to the working directory; environment lookup is injected through the `Environment` trait so tests never mutate process-wide state.
+      **Verified:** `check.ps1` passes in a copy of the tracked tree with no `config/`, `reference/`, game folder, Node.js, or Python. `doctor` resolves this machine's configured install. Config precedence, missing configuration, malformed config, and a folder without `AzurPromiliaJP_Data` are covered by tests.
+
+## Blocked
+
+(none)
+
+## Session log
+
+(none yet)
