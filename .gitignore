@@ -18,6 +18,7 @@ tests/fixtures/*
 # Build and scratch
 target/
 build/
+dist/
 tmp/
 
 # Editor / OS noise

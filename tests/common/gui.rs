@@ -45,6 +45,17 @@ impl Drop for Session {
 /// Start the GUI with the given settings and, optionally, state and save
 /// folders for its operations.
 pub fn launch(settings_path: &Path, state_dir: Option<&Path>, save_dir: Option<&Path>) -> Session {
+    launch_env(settings_path, state_dir, save_dir, &[])
+}
+
+/// Start the GUI with extra environment variables, for example the stand-in
+/// output path used by the launch test.
+pub fn launch_env(
+    settings_path: &Path,
+    state_dir: Option<&Path>,
+    save_dir: Option<&Path>,
+    extra: &[(&str, &Path)],
+) -> Session {
     let mut command = Command::new(env!("CARGO_BIN_EXE_PromiliaEN-GUI"));
     command
         .env("PROMILIAEN_SETTINGS_PATH", settings_path)
@@ -56,6 +67,9 @@ pub fn launch(settings_path: &Path, state_dir: Option<&Path>, save_dir: Option<&
     }
     if let Some(save) = save_dir {
         command.env("PROMILIAEN_GUI_SAVE_DIR", save);
+    }
+    for (name, value) in extra {
+        command.env(name, value);
     }
     Session {
         child: command.spawn().expect("start the GUI binary"),

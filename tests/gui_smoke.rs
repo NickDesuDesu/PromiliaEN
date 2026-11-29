@@ -63,7 +63,7 @@ fn the_layout_fits_at_100_and_150_percent() {
             .iter()
             .filter(|control| control.class == "Button" && control.tabstop)
             .count();
-        assert_eq!(buttons, 6, "every action has a tab stop");
+        assert_eq!(buttons, 7, "every action has a tab stop");
         assert_eq!(
             report.tab_order,
             vec![GAME_ID, 102, CATALOG_ID, 112],
@@ -119,10 +119,10 @@ fn the_binary_opens_a_versioned_window_and_restores_both_paths() {
         find_window(window, CATALOG_ID).map(window_text),
         Some(catalog_path.display().to_string())
     );
-    assert_eq!(tab_stop_children(window), 8, "every control has a tab stop");
+    assert_eq!(tab_stop_children(window), 9, "every control has a tab stop");
     assert_eq!(
         tab_order(window),
-        vec![GAME_ID, 102, CATALOG_ID, 112, 121, 122, 132],
+        vec![GAME_ID, 102, CATALOG_ID, 112, 121, 122, 132, 141],
         "the enabled actions follow the browse controls"
     );
 

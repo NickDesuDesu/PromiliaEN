@@ -114,7 +114,19 @@ The game folder resolves from `--game-dir`, else `PROMILIAEN_GAME_DIR`, else `co
 
 Run the Windows app with `cargo run --locked --bin PromiliaEN-GUI`; the release build produces `PromiliaEN-GUI.exe` and keeps `promiliaen.exe` as the console binary. The window has a fixed size, validates the selected game folder (`AzurPromiliaJP_Data` is required, `AzurPromiliaJP.exe` is checked for launching) and translation CSV, and shows a short correction beside a field that is wrong.
 
-**Extract CSV** creates a new catalog from the game alone. **Update CSV** needs the selected catalog and carries its translations into a new file. Both open a Save dialog, never overwrite an existing file, and select and remember the new catalog only after it was written. **Install Translation** is enabled when the game and catalog are valid and no backup is pending; close the game and launcher first. **Restore Original Files** is offered whenever the selected installation has a backup, even if the catalog is missing. Long operations run in the background, the actions are disabled while one is running, and the status area reports counts, skipped rows, or a concrete failure.
+**Extract CSV** creates a new catalog from the game alone. **Update CSV** needs the selected catalog and carries its translations into a new file. Both open a Save dialog, never overwrite an existing file, and select and remember the new catalog only after it was written. **Install Translation** is enabled when the game and catalog are valid and no backup is pending; close the game and launcher first. **Restore Original Files** is offered whenever the selected installation has a backup, even if the catalog is missing. **Launch Game** at the bottom starts `AzurPromiliaJP.exe` from the selected folder, with that folder as its working directory and `-start=azurpromilia_launcher` as its only argument; it is enabled once the executable exists and no patcher operation is running. Long operations run in the background, the actions are disabled while one is running, and the status area reports counts, skipped rows, or a concrete failure.
+
+## Test build
+
+Build both Windows executables in release mode and stage them together:
+
+```powershell
+powershell -File scripts/stage.ps1
+```
+
+The staged folder is `dist/PromiliaEN-Windows-x64/` (a build artifact, not committed) with `PromiliaEN-GUI.exe` for double-clicking and `promiliaen.exe` for the console. `README.txt` in that folder repeats the short usage notes. The release-mode smoke checks are `cargo test --release --locked --test apply_cli` for a staging-only apply/restore through the console and `cargo test --release --locked --test gui_workflow` for the desktop workflow; the GUI also accepts `--self-check [--scale 1.5]`.
+
+Checking the game actually starts with the expected argument and displays the translation is a manual step on the user's installation: run the staged GUI, choose the game folder and catalog, install, click **Launch Game**, and confirm the launcher opens and the translated text appears in game.
 
 Both selections are saved in `%LOCALAPPDATA%\PromiliaEN\settings.json` as they change and revalidated on the next launch, so the app behaves the same when opened from Explorer or a terminal. Set `PROMILIAEN_SETTINGS_PATH` to use a different file. A missing or unreadable settings file starts with empty fields and a note instead of failing; cancelling a folder or file picker keeps the previous selection.
 

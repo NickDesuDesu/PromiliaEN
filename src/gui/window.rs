@@ -65,6 +65,8 @@ use crate::unitycn::{self, KeyError};
 const WINDOW_CLASS: &str = "PromiliaEN.MainWindow";
 const WINDOW_TITLE: &str = concat!("PromiliaEN - ", env!("CARGO_PKG_VERSION"));
 const BODY_POINT_SIZE: f64 = 9.0;
+/// Argument the launcher receives from the game shortcut.
+const LAUNCH_ARGUMENT: &str = "-start=azurpromilia_launcher";
 
 const ID_GAME_HEADING: i32 = 100;
 const ID_GAME_PATH: i32 = 101;
@@ -80,6 +82,7 @@ const ID_INSTALL_HEADING: i32 = 130;
 const ID_INSTALL_NOTE: i32 = 131;
 const ID_INSTALL: i32 = 132;
 const ID_RESTORE: i32 = 133;
+const ID_LAUNCH: i32 = 141;
 const ID_STATUS: i32 = 201;
 const WM_APP_TASK_DONE: u32 = 0x8000 + 1;
 
@@ -220,6 +223,7 @@ struct Controls {
     install_note: HWND,
     install: HWND,
     restore: HWND,
+    launch: HWND,
     status: HWND,
 }
 
@@ -477,6 +481,15 @@ impl App {
                 button_style(),
                 layout.restore,
             );
+            self.controls.launch = create_control(
+                parent,
+                instance,
+                ID_LAUNCH,
+                "BUTTON",
+                "Launch Game",
+                button_style(),
+                layout.launch,
+            );
             self.controls.status = create_control(
                 parent,
                 instance,
@@ -498,6 +511,7 @@ impl App {
     /// independently of the order the controls were created in.
     fn order_controls(&self) {
         let reading_order = [
+            self.controls.launch,
             self.controls.status,
             self.controls.restore,
             self.controls.install,
@@ -548,6 +562,7 @@ impl App {
             (self.controls.install_note, self.body_font),
             (self.controls.install, self.body_font),
             (self.controls.restore, self.body_font),
+            (self.controls.launch, self.body_font),
             (self.controls.status, self.body_font),
         ];
         for (control, font) in fonts {
@@ -710,6 +725,11 @@ impl App {
             EnableWindow(self.controls.restore, (!busy && game && backup) as i32);
             EnableWindow(self.controls.game_browse, (!busy) as i32);
             EnableWindow(self.controls.catalog_browse, (!busy) as i32);
+            EnableWindow(
+                self.controls.launch,
+                (!busy && game && self.game.as_ref().is_some_and(|game| game.executable_found))
+                    as i32,
+            );
         }
     }
 
@@ -822,6 +842,38 @@ impl App {
         self.refresh_controls();
     }
 
+    /// Start the game's own launcher from the selected installation.
+    fn launch_game(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(game) = self.game.clone() else {
+            self.last_message = Some("Choose a valid game folder first.".to_owned());
+            self.refresh_controls();
+            return;
+        };
+        let executable =
+            std::path::absolute(&game.executable).unwrap_or_else(|_| game.executable.clone());
+        let directory = std::path::absolute(&game.root).unwrap_or_else(|_| game.root.clone());
+        match std::process::Command::new(&executable)
+            .arg(LAUNCH_ARGUMENT)
+            .current_dir(&directory)
+            .spawn()
+        {
+            Ok(_) => {
+                self.last_message = Some(format!("Started {}.", executable.display()));
+            }
+            Err(error) => {
+                self.last_message = Some(format!(
+                    "The game could not be started: {error}. Check that {} can run, then try \
+                     again.",
+                    executable.display()
+                ));
+            }
+        }
+        self.refresh_controls();
+    }
+
     fn on_command(&mut self, id: i32) {
         match id {
             ID_GAME_BROWSE => self.choose_game_folder(),
@@ -842,6 +894,7 @@ impl App {
             }
             ID_INSTALL => self.start_task(TaskKind::Apply, None),
             ID_RESTORE => self.start_task(TaskKind::Restore, None),
+            ID_LAUNCH => self.launch_game(),
             _ => {}
         }
     }
@@ -886,6 +939,7 @@ impl App {
             (self.controls.install_note, layout.install_note),
             (self.controls.install, layout.install),
             (self.controls.restore, layout.restore),
+            (self.controls.launch, layout.launch),
             (self.controls.status, layout.status),
         ];
         for (control, rect) in pairs {

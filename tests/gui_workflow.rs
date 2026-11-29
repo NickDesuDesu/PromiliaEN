@@ -29,6 +29,7 @@ const ID_EXTRACT: i32 = 121;
 const ID_UPDATE: i32 = 122;
 const ID_INSTALL: i32 = 132;
 const ID_RESTORE: i32 = 133;
+const ID_LAUNCH: i32 = 141;
 
 fn snapshot(root: &Path) -> HashMap<PathBuf, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, files: &mut HashMap<PathBuf, Vec<u8>>) {
@@ -104,6 +105,115 @@ fn backup_manifest(state: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[test]
+fn launch_game_records_the_argument_and_working_directory() {
+    const STANDIN: &str = r#"
+use std::io::Write;
+fn main() {
+    let out = std::env::var("PROMILIAEN_STANDIN_OUT").expect("output path");
+    let mut file = std::fs::File::create(out).expect("create record");
+    writeln!(file, "cwd={}", std::env::current_dir().expect("cwd").display())
+        .expect("write cwd");
+    for argument in std::env::args().skip(1) {
+        writeln!(file, "arg={argument}").expect("write argument");
+    }
+}
+"#;
+    let temp = TempDir::new().expect("temp directory");
+    let game = common::build_synthetic_game(&temp.path().join("Game Folder With Spaces"));
+    let source = temp.path().join("standin.rs");
+    fs::write(&source, STANDIN).expect("write stand-in source");
+    let executable = game.join("AzurPromiliaJP.exe");
+    let status = Command::new("rustc")
+        .arg("--edition=2021")
+        .arg("-o")
+        .arg(&executable)
+        .arg(&source)
+        .status()
+        .expect("run rustc to build the stand-in");
+    assert!(status.success(), "the launch stand-in did not compile");
+    let record = temp.path().join("record.txt");
+    let settings_path = temp.path().join("settings.json");
+    settings::save(
+        &settings_path,
+        &Settings {
+            game_dir: Some(game.clone()),
+            translation_csv: None,
+        },
+    )
+    .expect("save settings");
+
+    let mut session = ui::launch_env(
+        &settings_path,
+        Some(&temp.path().join("state")),
+        None,
+        &[("PROMILIAEN_STANDIN_OUT", &record)],
+    );
+    let window = ui::wait_for_window(session.id(), Duration::from_secs(15))
+        .expect("the GUI did not open a window");
+    let button = ui::control(window, ID_LAUNCH).expect("launch button");
+    assert!(
+        ui::enabled(button),
+        "launch is enabled for a folder with the executable"
+    );
+
+    ui::click(button);
+    ui::wait_until("the stand-in to run", Duration::from_secs(30), || {
+        record.is_file()
+    });
+    let text = fs::read_to_string(&record).expect("read stand-in record");
+    let expected = std::path::absolute(&game).expect("absolute game path");
+    assert!(
+        text.lines()
+            .any(|line| line == format!("cwd={}", expected.display())),
+        "the game runs in its own folder:\n{text}"
+    );
+    let arguments = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("arg="))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        arguments,
+        vec!["-start=azurpromilia_launcher"],
+        "exactly one launcher argument:\n{text}"
+    );
+    ui::close_and_wait(&mut session, window);
+}
+
+#[test]
+fn a_broken_executable_reports_a_launch_error() {
+    let temp = TempDir::new().expect("temp directory");
+    let game = common::build_synthetic_game(&temp.path().join("Game"));
+    fs::write(game.join("AzurPromiliaJP.exe"), b"not a real executable")
+        .expect("write broken executable");
+    let settings_path = temp.path().join("settings.json");
+    settings::save(
+        &settings_path,
+        &Settings {
+            game_dir: Some(game),
+            translation_csv: None,
+        },
+    )
+    .expect("save settings");
+
+    let mut session = ui::launch(&settings_path, Some(&temp.path().join("state")), None);
+    let window = ui::wait_for_window(session.id(), Duration::from_secs(15))
+        .expect("the GUI did not open a window");
+    let button = ui::control(window, ID_LAUNCH).expect("launch button");
+    assert!(ui::enabled(button), "a file is offered for launching");
+
+    ui::click(button);
+    ui::wait_until("the launch error", Duration::from_secs(10), || {
+        status(window).contains("could not be started")
+    });
+    assert!(
+        status(window).contains("AzurPromiliaJP.exe"),
+        "the error names the executable: {}",
+        status(window)
+    );
+    ui::close_and_wait(&mut session, window);
 }
 
 #[test]
