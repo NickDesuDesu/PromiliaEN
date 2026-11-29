@@ -6,8 +6,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use promiliaen::catalog;
-use promiliaen::config::{self, GameDirSource, ProcessEnvironment, resolve_game_dir};
-use promiliaen::{carry, game};
+use promiliaen::config::{self, GameDir, GameDirSource, ProcessEnvironment, resolve_game_dir};
+use promiliaen::unitycn::{self, KeyError, UnityKey};
+use promiliaen::{apply, carry, game};
 
 const USAGE: &str = "\
 PromiliaEN - offline translation patcher for Azur Promilia JP
@@ -19,6 +20,8 @@ Commands:
   doctor                              Show the resolved game folder and check its layout
   extract <output.csv>                Export the combined Japanese catalog
   update <previous.csv> <output.csv>  Carry translations into a fresh catalog
+  apply <catalog.csv>                 Build and install a patched game
+  restore                             Restore the files saved by the last apply
   help                                Show this message
   --version                           Show the version
 
@@ -58,6 +61,10 @@ fn run(args: &[OsString]) -> Result<ExitCode, String> {
         [command, previous, output] if command == "update" => {
             update(Path::new(previous), Path::new(output)).map(|()| ExitCode::SUCCESS)
         }
+        [command, catalog] if command == "apply" => {
+            apply_catalog(Path::new(catalog)).map(|()| ExitCode::SUCCESS)
+        }
+        [command] if command == "restore" => restore().map(|()| ExitCode::SUCCESS),
         _ => Err(format!("unknown command or argument count\n\n{USAGE}")),
     }
 }
@@ -68,9 +75,66 @@ fn is_help(command: &OsString) -> bool {
         .is_some_and(|text| matches!(text, "help" | "--help" | "-h"))
 }
 
-fn resolve_game() -> Result<promiliaen::config::GameDir, String> {
+fn resolve_game() -> Result<GameDir, String> {
     let config_path = Path::new(config::CONFIG_PATH);
     resolve_game_dir(config_path, &ProcessEnvironment).map_err(|error| error.to_string())
+}
+
+fn optional_key(game: &GameDir) -> Result<Option<UnityKey>, String> {
+    match unitycn::resolve_key(game.root(), &ProcessEnvironment) {
+        Ok(key) => Ok(Some(key)),
+        Err(KeyError::MissingFile { .. }) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn apply_catalog(catalog_path: &Path) -> Result<(), String> {
+    let game = resolve_game()?;
+    check_install(&game)?;
+    let bytes = fs::read(catalog_path)
+        .map_err(|error| format!("could not read {}: {error}", catalog_path.display()))?;
+    let catalog = catalog::read_combined(&bytes)
+        .map_err(|error| format!("{}: {error}", catalog_path.display()))?;
+    let backup_dir = Path::new(promiliaen::backup::DEFAULT_BACKUP_DIR);
+    if backup_dir.join("manifest.json").exists() {
+        return Err(
+            "a backup already exists; run restore before applying another patch".to_owned(),
+        );
+    }
+    let build_dir = Path::new("build");
+    if build_dir.exists() {
+        fs::remove_dir_all(build_dir)
+            .map_err(|error| format!("could not clear {}: {error}", build_dir.display()))?;
+    }
+    let key = optional_key(&game)?;
+    let build = apply::build(game.root(), &catalog.rows, key.as_ref(), build_dir)
+        .map_err(|error| error.to_string())?;
+    let installed =
+        apply::install(game.root(), &build, backup_dir, None).map_err(|error| error.to_string())?;
+    println!("{}", build.stats);
+    println!(
+        "Installed {} file(s){}",
+        installed.files,
+        if installed.partial { " (partial)" } else { "" }
+    );
+    println!("Originals are backed up in {}", backup_dir.display());
+    Ok(())
+}
+
+fn restore() -> Result<(), String> {
+    let backup_dir = Path::new(promiliaen::backup::DEFAULT_BACKUP_DIR);
+    if !backup_dir.join("manifest.json").is_file() {
+        return Err(format!("no backup was found in {}", backup_dir.display()));
+    }
+    apply::restore(backup_dir).map_err(|error| error.to_string())?;
+    fs::remove_dir_all(backup_dir).map_err(|error| {
+        format!(
+            "originals were restored but {} could not be removed: {error}",
+            backup_dir.display()
+        )
+    })?;
+    println!("Original files restored.");
+    Ok(())
 }
 
 fn doctor() -> Result<(), String> {

@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crc32fast::hash as crc32;
+use md5::Digest as _;
 use promiliaen::codec::{WRAPPED_BLOCK_SIZE, WRAPPED_BLOCKS, WRAPPED_HEADER_SIZE, WRAPPED_PERIOD};
 
 /// Identity string stored at pool index 1.
@@ -35,12 +36,18 @@ pub fn build_synthetic_game(root: &Path) -> PathBuf {
     let table_payload = table_payload();
     let table_archive = wrap(&table_payload);
 
-    write_package(&data, "raw_base_package", "1", "pool.r", &pool_archive);
+    write_package(
+        &data,
+        "raw_base_package",
+        "1",
+        "heqmts9lcjdvbupu0x2wpg.r",
+        &pool_archive,
+    );
     write_package(
         &data,
         "raw_streaming_package",
         "1",
-        "table.r",
+        "5g1m5b4sbqlfalcxoaquw.r",
         &table_archive,
     );
     fs::write(data.join("resources.assets"), startup_asset(STARTUP_CSV))
@@ -61,12 +68,17 @@ fn write_package(data: &Path, package: &str, revision: &str, pack: &str, archive
         archive.len() as u64,
         crc32(archive),
     );
+    let manifest_path = dir
+        .join("ManifestFiles")
+        .join(format!("0release_{package}_{revision}.bytes"));
+    let digest = format!("{:x}", md5::Md5::digest(&manifest));
     fs::write(
         dir.join("ManifestFiles")
-            .join(format!("0release_{package}_{revision}.bytes")),
-        manifest,
+            .join(format!("0release_{package}_{revision}.hash")),
+        digest,
     )
-    .expect("write manifest");
+    .expect("write manifest hash");
+    fs::write(manifest_path, manifest).expect("write manifest");
 }
 
 fn push_u32(output: &mut Vec<u8>, value: u32) {

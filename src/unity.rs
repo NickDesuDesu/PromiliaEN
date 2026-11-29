@@ -15,10 +15,29 @@ pub const STARTUP_ASSET: &str = "builtInLangString";
 
 /// Return the startup locale CSV stored in `resources.assets`.
 pub fn startup_csv(bytes: &[u8]) -> Result<&[u8], UnityError> {
-    SerializedFile::read(bytes)?.text_asset(STARTUP_ASSET)
+    SerializedFile::read(bytes)?
+        .text_asset(STARTUP_ASSET)
+        .map(|(_, value, _)| value)
+}
+
+/// Replace the startup CSV, preserving all other SerializedFile objects.
+pub fn replace_startup_csv(bytes: &[u8], script: &[u8]) -> Result<Vec<u8>, UnityError> {
+    let file = SerializedFile::read(bytes)?;
+    let target = file.text_asset(STARTUP_ASSET)?.0.id;
+    let output = file.replace_text_asset(STARTUP_ASSET, script)?;
+    let check = SerializedFile::read(&output)?;
+    if check.text_asset(STARTUP_ASSET)?.1 != script || !same_objects(&file, &check, target) {
+        return Err(UnityError::UnsupportedLayout {
+            detail: "the replacement TextAsset failed readback".to_owned(),
+        });
+    }
+    drop(check);
+    Ok(output)
 }
 
 struct Object {
+    id: i64,
+    record: usize,
     class: i32,
     start: usize,
     size: usize,
@@ -26,6 +45,7 @@ struct Object {
 
 struct SerializedFile<'a> {
     bytes: &'a [u8],
+    data_start: usize,
     objects: Vec<Object>,
 }
 
@@ -107,6 +127,7 @@ impl<'a> SerializedFile<'a> {
         for _ in 0..object_count {
             reader.align(4)?;
             let id = reader.i64()?;
+            let record = reader.at;
             let relative = reader.i64()?;
             let size = reader.u32()? as usize;
             let type_index = reader.i32()?;
@@ -136,13 +157,23 @@ impl<'a> SerializedFile<'a> {
                     detail: "duplicate object id".to_owned(),
                 });
             }
-            objects.push(Object { class, start, size });
+            objects.push(Object {
+                id,
+                record,
+                class,
+                start,
+                size,
+            });
         }
 
-        Ok(Self { bytes, objects })
+        Ok(Self {
+            bytes,
+            data_start,
+            objects,
+        })
     }
 
-    fn text_asset(&self, name: &str) -> Result<&'a [u8], UnityError> {
+    fn text_asset(&self, name: &str) -> Result<(&Object, &'a [u8], usize), UnityError> {
         let mut found = None;
         for object in self
             .objects
@@ -154,6 +185,7 @@ impl<'a> SerializedFile<'a> {
             if reader.string()? != name.as_bytes() {
                 continue;
             }
+            let prefix = reader.at;
             let value = reader.string()?;
             if reader.at != bytes.len() {
                 return Err(UnityError::UnsupportedLayout {
@@ -165,12 +197,67 @@ impl<'a> SerializedFile<'a> {
                     name: name.to_owned(),
                 });
             }
-            found = Some(value);
+            found = Some((object, value, prefix));
         }
         found.ok_or_else(|| UnityError::MissingAsset {
             name: name.to_owned(),
         })
     }
+
+    /// Replace the startup CSV inside a serialized file, keeping every other
+    /// object and alignment intact.
+    fn replace_text_asset(&self, name: &str, script: &[u8]) -> Result<Vec<u8>, UnityError> {
+        let (target, _, prefix) = self.text_asset(name)?;
+        let mut replacement = self.bytes[target.start..target.start + prefix].to_vec();
+        replacement.extend_from_slice(
+            &(i32::try_from(script.len()).map_err(|_| UnityError::UnsupportedLayout {
+                detail: "the replacement text is too large".to_owned(),
+            })?)
+            .to_le_bytes(),
+        );
+        replacement.extend_from_slice(script);
+        replacement.resize(replacement.len().next_multiple_of(4), 0);
+        let padding = (target.size % 8 + 8 - replacement.len() % 8) % 8;
+        let shift = replacement.len() as i64 + padding as i64 - target.size as i64;
+        let new_length =
+            self.bytes
+                .len()
+                .checked_add_signed(shift as isize)
+                .ok_or(UnityError::BadBounds {
+                    detail: "the replacement changes the file size unexpectedly".to_owned(),
+                })?;
+        let mut output = Vec::with_capacity(new_length);
+        output.extend_from_slice(&self.bytes[..target.start]);
+        output.extend_from_slice(&replacement);
+        output.resize(output.len() + padding, 0);
+        output.extend_from_slice(&self.bytes[target.start + target.size..]);
+        output[24..32].copy_from_slice(&(new_length as u64).to_be_bytes());
+        output[target.record + 8..target.record + 12]
+            .copy_from_slice(&(replacement.len() as u32).to_le_bytes());
+        for object in &self.objects {
+            if object.start > target.start {
+                let offset = (object.start - self.data_start) as i64 + shift;
+                output[object.record..object.record + 8].copy_from_slice(&offset.to_le_bytes());
+            }
+        }
+        Ok(output)
+    }
+}
+
+/// A SerializedFile object unchanged by a replacement.
+fn same_objects(before: &SerializedFile<'_>, after: &SerializedFile<'_>, target: i64) -> bool {
+    before.objects.len() == after.objects.len()
+        && before
+            .objects
+            .iter()
+            .zip(&after.objects)
+            .all(|(left, right)| {
+                left.id == right.id
+                    && left.class == right.class
+                    && (left.id == target
+                        || before.bytes[left.start..left.start + left.size]
+                            == after.bytes[right.start..right.start + right.size])
+            })
 }
 
 struct Reader<'a> {

@@ -120,6 +120,25 @@ impl Codec {
         )
     }
 
+    /// Encode a payload behind a copy of `header` (the first 4120 bytes of the
+    /// original archive).
+    pub fn encode(&self, header: &[u8], payload: &[u8]) -> Result<Vec<u8>, CodecError> {
+        if header.len() != WRAPPED_HEADER_SIZE {
+            return Err(CodecError::SliceOutOfBounds {
+                offset: 0,
+                length: header.len(),
+                archive_length: WRAPPED_HEADER_SIZE,
+            });
+        }
+        let mut encoded = Vec::with_capacity(WRAPPED_HEADER_SIZE + payload.len());
+        encoded.extend_from_slice(header);
+        for (index, byte) in payload.iter().enumerate() {
+            let position = WRAPPED_HEADER_SIZE + index;
+            encoded.push(byte ^ self.mask[position & (WRAPPED_PERIOD - 1)]);
+        }
+        Ok(encoded)
+    }
+
     /// Decode `length` bytes starting at the absolute archive offset `offset`.
     ///
     /// `offset` must point past the header; callers that read a table usually

@@ -149,6 +149,23 @@ impl Backup {
         &self.manifest.files
     }
 
+    /// Record the expected hash of a patched destination before writing it.
+    pub fn record_installed_hash(&mut self, path: &Path, sha256: &str) -> Result<(), BackupError> {
+        let key = path.to_str().ok_or_else(|| BackupError::InvalidPath {
+            path: path.to_path_buf(),
+        })?;
+        let entry = self
+            .manifest
+            .files
+            .iter_mut()
+            .find(|entry| entry.path == key)
+            .ok_or_else(|| BackupError::UnknownPath {
+                path: path.to_path_buf(),
+            })?;
+        entry.installed_sha256 = Some(sha256.to_owned());
+        write_manifest(&self.directory, &self.manifest)
+    }
+
     /// Record the hash of a patched destination.
     pub fn mark_installed(&mut self, path: &Path) -> Result<(), BackupError> {
         let key = path.to_str().ok_or_else(|| BackupError::InvalidPath {
@@ -192,10 +209,11 @@ impl Backup {
             let destination = Path::new(&entry.path);
             match fs::read(destination) {
                 Ok(bytes) => {
-                    let expected = entry.installed_sha256.as_deref().unwrap_or(&entry.sha256);
-                    if digest(&bytes) != expected {
+                    let current = digest(&bytes);
+                    let expected = entry.installed_sha256.as_deref();
+                    if current != entry.sha256 && Some(current.as_str()) != expected {
                         failures.push(format!(
-                            "{} does not match the recorded file; another tool may have changed it",
+                            "{} does not match the original or installed file; another tool may have changed it",
                             destination.display()
                         ));
                     }
