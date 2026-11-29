@@ -14,6 +14,7 @@ pub mod codec;
 pub mod config;
 pub mod extract;
 pub mod game;
+pub mod gui;
 pub mod ops;
 pub mod package;
 pub mod pool;

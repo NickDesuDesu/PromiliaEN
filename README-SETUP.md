@@ -7,7 +7,7 @@ Use this kit to start a fresh implementation of the Windows translation patcher 
 | File | Role |
 |---|---|
 | `AGENTS.md` | Rust implementation, game-file safeguards, testing, and commit conventions |
-| `TASKS.md` | Ordered backlog with acceptance criteria for T-001 through T-017 |
+| `TASKS.md` | Ordered backlog with acceptance criteria for T-001 through T-021 |
 | `reference/` | Read-only snapshot of the old patcher, excluded from Git |
 | `config/game.local.json` | Local game path, excluded from Git |
 | `tools/README.md` | How to capture reference outputs and run the historical workers |
@@ -109,6 +109,14 @@ Run the built binary with `cargo run --locked -- <command>`:
 Backups and staging live under `%LOCALAPPDATA%\PromiliaEN\installations\<game folder>-<hash>\`, keyed by the selected installation, so an apply started from Explorer can be restored from a different terminal. Set `PROMILIAEN_STATE_DIR` to move that folder. A `tmp/backup` left by an older build is still restored, but only when its manifest records files inside the selected installation; another installation's backup is left alone.
 
 The game folder resolves from `--game-dir`, else `PROMILIAEN_GAME_DIR`, else `config/game.local.json`. The patcher derives the UnityCN bundle key from the installed game when an operation needs it; set `PROMILIAEN_UNITY_KEY` to the 16-byte key to override derivation.
+
+## Desktop window
+
+Run the Windows app with `cargo run --locked --bin PromiliaEN-GUI`; the release build produces `PromiliaEN-GUI.exe` and keeps `promiliaen.exe` as the console binary. The window has a fixed size, validates the selected game folder (`AzurPromiliaJP_Data` is required, `AzurPromiliaJP.exe` is checked for launching) and translation CSV, and shows a short correction beside a field that is wrong.
+
+Both selections are saved in `%LOCALAPPDATA%\PromiliaEN\settings.json` as they change and revalidated on the next launch, so the app behaves the same when opened from Explorer or a terminal. Set `PROMILIAEN_SETTINGS_PATH` to use a different file. A missing or unreadable settings file starts with empty fields and a note instead of failing; cancelling a folder or file picker keeps the previous selection.
+
+`PromiliaEN-GUI.exe --self-check [--scale 1.5]` builds the window without showing it and prints the versioned title, icon size, tab order, and control rectangles. The smoke tests use it to check layout at 100% and 150% scaling; `PROMILIAEN_GUI_SCALE` forces a scale for manual screenshots.
 
 ## Reviewing changes
 

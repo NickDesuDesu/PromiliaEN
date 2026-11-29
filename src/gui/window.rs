@@ -1,0 +1,1214 @@
+//! The PromiliaEN desktop window.
+//!
+//! A fixed-size window with native Win32 controls, so the shipped app needs
+//! nothing beyond Windows itself. Step 1 selects the game folder and Step 2
+//! the translation CSV; both selections are validated, remembered in
+//! [`super::settings`], and restored on the next launch. Layout comes from
+//! [`super::layout`] so every display scale places the same controls.
+//!
+//! `self_check` builds the same window without showing it and returns the
+//! title, icon, tab order, and control rectangles. The smoke test uses it at
+//! 100% and 150% scaling; the product binary exposes it as `--self-check`.
+
+use std::ffi::{OsString, c_void};
+use std::fmt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetSysColor, GetSysColorBrush, HFONT, OUT_DEFAULT_PRECIS,
+    SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
+    GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_RETURN};
+use windows_sys::Win32::UI::Shell::{
+    BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
+    SHGetPathFromIDListW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    BM_CLICK, BN_CLICKED, CREATESTRUCTW, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_READONLY, GW_CHILD,
+    GW_HWNDNEXT, GWLP_USERDATA, GetClassLongPtrW, GetClientRect, GetDlgCtrlID, GetMessageW,
+    GetNextDlgTabItem, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IsDialogMessageW, LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
+    MoveWindow, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    UnregisterClassW, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_GETICON, WM_KEYDOWN, WM_NCCREATE, WM_SETFONT, WM_SETICON, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
+};
+
+use crate::config::ProcessEnvironment;
+use crate::gui::icon;
+use crate::gui::layout::{CLIENT_HEIGHT, CLIENT_WIDTH, Layout};
+use crate::gui::settings::{self, Settings};
+use crate::gui::validate::{self, CatalogFile, GameFolder, Problem};
+
+const WINDOW_CLASS: &str = "PromiliaEN.MainWindow";
+const WINDOW_TITLE: &str = concat!("PromiliaEN - ", env!("CARGO_PKG_VERSION"));
+const BODY_POINT_SIZE: f64 = 9.0;
+
+const ID_GAME_HEADING: i32 = 100;
+const ID_GAME_PATH: i32 = 101;
+const ID_GAME_BROWSE: i32 = 102;
+const ID_GAME_NOTE: i32 = 103;
+const ID_CATALOG_HEADING: i32 = 110;
+const ID_CATALOG_PATH: i32 = 111;
+const ID_CATALOG_BROWSE: i32 = 112;
+const ID_CATALOG_NOTE: i32 = 113;
+const ID_STATUS: i32 = 201;
+
+const TAB_ORDER: [i32; 4] = [
+    ID_GAME_PATH,
+    ID_GAME_BROWSE,
+    ID_CATALOG_PATH,
+    ID_CATALOG_BROWSE,
+];
+
+const NOTE_COLOR: u32 = 164; // RGB(164, 0, 0), dark red.
+
+/// Start the desktop app and run its message loop.
+pub fn run() -> Result<ExitCode, String> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let loaded = settings::load_default(&ProcessEnvironment);
+    let mut app = Box::new(App::new(loaded, true, None));
+    app.prepare();
+    create_window(&mut app, true)?;
+    app.show();
+    let code = message_loop(&app)?;
+    app.cleanup();
+    unregister_window_class();
+    Ok(code)
+}
+
+/// Build the window without showing it and report what the smoke test needs.
+pub fn self_check(scale: Option<f64>) -> Result<SelfCheck, String> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let mut app = Box::new(App::new(
+        settings::Loaded {
+            settings: Settings::default(),
+            path: Err("self-check does not save settings".to_owned()),
+            warning: None,
+        },
+        false,
+        Some(scale.unwrap_or_else(app_scale)),
+    ));
+    app.prepare();
+    create_window(&mut app, false)?;
+    app.fit();
+    let report = app.describe_window();
+    unsafe {
+        DestroyWindow(app.window);
+        unregister_window_class();
+    }
+    app.cleanup();
+    report
+}
+
+/// Remove the window class so a later self-check starts from a clean process
+/// state, including a fresh icon.
+fn unregister_window_class() {
+    let class_name = wide(WINDOW_CLASS);
+    unsafe {
+        UnregisterClassW(class_name.as_ptr(), GetModuleHandleW(std::ptr::null()));
+    }
+}
+
+fn app_scale() -> f64 {
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
+}
+
+struct App {
+    window: HWND,
+    controls: Controls,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    persist_settings: bool,
+    forced_scale: Option<f64>,
+    scale: f64,
+    body_font: HFONT,
+    heading_font: HFONT,
+    icon: Option<HICON>,
+    game: Option<GameFolder>,
+    catalog: Option<CatalogFile>,
+    game_problem: Option<Problem>,
+    catalog_problem: Option<Problem>,
+    settings_warning: Option<String>,
+    save_problem: Option<String>,
+    status: String,
+}
+
+type HICON = *mut c_void;
+
+#[derive(Clone, Copy, Default)]
+struct Controls {
+    game_heading: HWND,
+    game_path: HWND,
+    game_browse: HWND,
+    game_note: HWND,
+    catalog_heading: HWND,
+    catalog_path: HWND,
+    catalog_browse: HWND,
+    catalog_note: HWND,
+    status: HWND,
+}
+
+impl App {
+    fn new(loaded: settings::Loaded, persist_settings: bool, forced_scale: Option<f64>) -> Self {
+        let settings_path = match &loaded.path {
+            Ok(path) => Some(path.clone()),
+            Err(_) => None,
+        };
+        let mut app = Self {
+            window: std::ptr::null_mut(),
+            controls: Controls::default(),
+            settings: loaded.settings,
+            settings_path,
+            persist_settings,
+            forced_scale,
+            scale: forced_scale.unwrap_or(1.0),
+            body_font: std::ptr::null_mut(),
+            heading_font: std::ptr::null_mut(),
+            icon: None,
+            game: None,
+            catalog: None,
+            game_problem: None,
+            catalog_problem: None,
+            settings_warning: loaded.warning,
+            save_problem: None,
+            status: String::new(),
+        };
+        app.refresh_validation();
+        app
+    }
+
+    /// Create the icon and fonts that depend on the display scale.
+    fn prepare(&mut self) {
+        self.icon = create_icon();
+        self.scale = self
+            .forced_scale
+            .unwrap_or_else(|| display_scale(self.window));
+        self.create_fonts();
+    }
+
+    fn create_fonts(&mut self) {
+        if !self.body_font.is_null() {
+            unsafe {
+                DeleteObject(self.body_font as *mut c_void);
+            }
+        }
+        if !self.heading_font.is_null() {
+            unsafe {
+                DeleteObject(self.heading_font as *mut c_void);
+            }
+        }
+        self.body_font = make_font(self.scale, FW_NORMAL);
+        self.heading_font = make_font(self.scale, FW_SEMIBOLD);
+    }
+
+    /// Release the GDI and icon handles owned by the window.
+    fn cleanup(&mut self) {
+        unsafe {
+            if let Some(icon) = self.icon.take() {
+                DestroyIcon(icon);
+            }
+            if !self.body_font.is_null() {
+                DeleteObject(self.body_font as *mut c_void);
+                self.body_font = std::ptr::null_mut();
+            }
+            if !self.heading_font.is_null() {
+                DeleteObject(self.heading_font as *mut c_void);
+                self.heading_font = std::ptr::null_mut();
+            }
+        }
+    }
+
+    fn show(&mut self) {
+        self.fit();
+        unsafe {
+            ShowWindow(self.window, SW_SHOW);
+            UpdateWindow(self.window);
+        }
+    }
+
+    /// Size the window so its client area matches the logical layout.
+    fn fit(&mut self) {
+        unsafe {
+            let (width, height) = Layout::client_size(self.scale);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            let style = window_style();
+            AdjustWindowRectExForDpi(&mut rect, style, 0, 0, (self.scale * 96.0).round() as u32);
+            let outer_width = rect.right - rect.left;
+            let outer_height = rect.bottom - rect.top;
+            let mut work = RECT::default();
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut c_void, 0);
+            let work_width = work.right - work.left;
+            let work_height = work.bottom - work.top;
+            let x = work.left + ((work_width - outer_width) / 2).max(0);
+            let y = work.top + ((work_height - outer_height) / 2).max(0);
+            SetWindowPos(
+                self.window,
+                std::ptr::null_mut(),
+                x,
+                y,
+                outer_width,
+                outer_height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn startup(&mut self, window: HWND) {
+        self.window = window;
+        if let Some(icon) = self.icon {
+            unsafe {
+                SendMessageW(window, WM_SETICON, ICON_BIG as WPARAM, icon as LPARAM);
+                SendMessageW(window, WM_SETICON, ICON_SMALL as WPARAM, icon as LPARAM);
+                SetClassLongPtrW(window, -14, icon as isize); // GCLP_HICON
+            }
+        }
+        let layout = Layout::for_scale(self.scale);
+        let parent = window;
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            self.controls.game_heading = create_control(
+                parent,
+                instance,
+                ID_GAME_HEADING,
+                "STATIC",
+                "Step 1 — Select Game Path",
+                static_style(),
+                layout.game_heading,
+            );
+            self.controls.game_path = create_control(
+                parent,
+                instance,
+                ID_GAME_PATH,
+                "EDIT",
+                "",
+                edit_style(),
+                layout.game_path,
+            );
+            self.controls.game_browse = create_control(
+                parent,
+                instance,
+                ID_GAME_BROWSE,
+                "BUTTON",
+                "Browse…",
+                button_style(),
+                layout.game_browse,
+            );
+            self.controls.game_note = create_control(
+                parent,
+                instance,
+                ID_GAME_NOTE,
+                "STATIC",
+                "",
+                static_style(),
+                layout.game_note,
+            );
+            self.controls.catalog_heading = create_control(
+                parent,
+                instance,
+                ID_CATALOG_HEADING,
+                "STATIC",
+                "Step 2 — Select Translation CSV",
+                static_style(),
+                layout.catalog_heading,
+            );
+            self.controls.catalog_path = create_control(
+                parent,
+                instance,
+                ID_CATALOG_PATH,
+                "EDIT",
+                "",
+                edit_style(),
+                layout.catalog_path,
+            );
+            self.controls.catalog_browse = create_control(
+                parent,
+                instance,
+                ID_CATALOG_BROWSE,
+                "BUTTON",
+                "Browse…",
+                button_style(),
+                layout.catalog_browse,
+            );
+            self.controls.catalog_note = create_control(
+                parent,
+                instance,
+                ID_CATALOG_NOTE,
+                "STATIC",
+                "",
+                static_style(),
+                layout.catalog_note,
+            );
+            self.controls.status = create_control(
+                parent,
+                instance,
+                ID_STATUS,
+                "STATIC",
+                "",
+                static_style(),
+                layout.status,
+            );
+            self.order_controls();
+            self.apply_fonts();
+            self.refresh_controls();
+        }
+    }
+
+    /// Put the controls in reading order from top to bottom in the Z order.
+    ///
+    /// Tab traversal follows the Z order, so this fixes the keyboard sequence
+    /// independently of the order the controls were created in.
+    fn order_controls(&self) {
+        let reading_order = [
+            self.controls.status,
+            self.controls.catalog_note,
+            self.controls.catalog_browse,
+            self.controls.catalog_path,
+            self.controls.catalog_heading,
+            self.controls.game_note,
+            self.controls.game_browse,
+            self.controls.game_path,
+            self.controls.game_heading,
+        ];
+        for control in reading_order {
+            if control.is_null() {
+                continue;
+            }
+            unsafe {
+                SetWindowPos(
+                    control,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    fn apply_fonts(&self) {
+        let fonts = [
+            (self.controls.game_heading, self.heading_font),
+            (self.controls.catalog_heading, self.heading_font),
+            (self.controls.game_path, self.body_font),
+            (self.controls.game_browse, self.body_font),
+            (self.controls.game_note, self.body_font),
+            (self.controls.catalog_path, self.body_font),
+            (self.controls.catalog_browse, self.body_font),
+            (self.controls.catalog_note, self.body_font),
+            (self.controls.status, self.body_font),
+        ];
+        for (control, font) in fonts {
+            if control.is_null() || font.is_null() {
+                continue;
+            }
+            unsafe {
+                SendMessageW(control, WM_SETFONT, font as WPARAM, 1);
+            }
+        }
+    }
+
+    fn refresh_validation(&mut self) {
+        self.game = None;
+        self.game_problem = None;
+        self.catalog = None;
+        self.catalog_problem = None;
+        if let Some(path) = &self.settings.game_dir {
+            match validate::check_game_folder(path) {
+                Ok(folder) => self.game = Some(folder),
+                Err(problem) => self.game_problem = Some(problem),
+            }
+        }
+        if let Some(path) = &self.settings.translation_csv {
+            match validate::check_catalog(path) {
+                Ok(catalog) => self.catalog = Some(catalog),
+                Err(problem) => self.catalog_problem = Some(problem),
+            }
+        }
+    }
+
+    fn describe_status(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(problem) = &self.game_problem {
+            lines.push(problem.detail.clone());
+        }
+        if let Some(problem) = &self.catalog_problem {
+            lines.push(problem.detail.clone());
+        }
+        if let Some(warning) = &self.settings_warning {
+            lines.push(warning.clone());
+        }
+        if let Some(problem) = &self.save_problem {
+            lines.push(problem.clone());
+        }
+        if lines.is_empty() {
+            match (&self.game, &self.catalog) {
+                (Some(game), Some(catalog)) => {
+                    lines.push(format!("{} {}", game.summary(), catalog.summary()));
+                }
+                (Some(game), None) => {
+                    lines.push(game.summary());
+                    lines.push("Choose your translation CSV in Step 2.".to_owned());
+                }
+                (None, Some(catalog)) => {
+                    lines.push(catalog.summary());
+                    lines.push("Choose your game folder in Step 1.".to_owned());
+                }
+                (None, None) => {
+                    lines.push("Choose the game folder and your translation CSV.".to_owned());
+                }
+            }
+        }
+        lines.join("\r\n")
+    }
+
+    fn refresh_controls(&mut self) {
+        let game_path = self
+            .settings
+            .game_dir
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let catalog_path = self
+            .settings
+            .translation_csv
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let game_note = self
+            .game_problem
+            .as_ref()
+            .map(|problem| problem.short.clone())
+            .unwrap_or_default();
+        let catalog_note = self
+            .catalog_problem
+            .as_ref()
+            .map(|problem| problem.short.clone())
+            .unwrap_or_default();
+        self.status = self.describe_status();
+        unsafe {
+            set_text(self.controls.game_path, &game_path);
+            set_text(self.controls.game_note, &game_note);
+            set_text(self.controls.catalog_path, &catalog_path);
+            set_text(self.controls.catalog_note, &catalog_note);
+            set_text(self.controls.status, &self.status);
+        }
+    }
+
+    fn choose_game_folder(&mut self) {
+        let Some(folder) = pick_folder(self.window) else {
+            return;
+        };
+        self.settings.game_dir = Some(folder);
+        self.save_problem = self.persist();
+        self.refresh_validation();
+        self.refresh_controls();
+    }
+
+    fn choose_catalog(&mut self) {
+        let Some(csv) = pick_catalog(self.window, self.settings.translation_csv.as_deref()) else {
+            return;
+        };
+        self.settings.translation_csv = Some(csv);
+        self.save_problem = self.persist();
+        self.refresh_validation();
+        self.refresh_controls();
+    }
+
+    fn persist(&mut self) -> Option<String> {
+        if !self.persist_settings {
+            return None;
+        }
+        let path = self.settings_path.as_ref()?;
+        settings::save(path, &self.settings)
+            .err()
+            .map(|error| format!("Your selection works, but it could not be remembered: {error}"))
+    }
+
+    fn on_command(&mut self, id: i32) {
+        match id {
+            ID_GAME_BROWSE => self.choose_game_folder(),
+            ID_CATALOG_BROWSE => self.choose_catalog(),
+            _ => {}
+        }
+    }
+
+    fn on_dpi_changed(&mut self, wparam: WPARAM) {
+        if self.forced_scale.is_some() {
+            return;
+        }
+        let dpi = (wparam & 0xffff) as u32;
+        if dpi == 0 {
+            return;
+        }
+        self.scale = f64::from(dpi) / 96.0;
+        self.create_fonts();
+        self.apply_fonts();
+        self.relayout();
+    }
+
+    fn relayout(&self) {
+        let layout = Layout::for_scale(self.scale);
+        let pairs = [
+            (self.controls.game_heading, layout.game_heading),
+            (self.controls.game_path, layout.game_path),
+            (self.controls.game_browse, layout.game_browse),
+            (self.controls.game_note, layout.game_note),
+            (self.controls.catalog_heading, layout.catalog_heading),
+            (self.controls.catalog_path, layout.catalog_path),
+            (self.controls.catalog_browse, layout.catalog_browse),
+            (self.controls.catalog_note, layout.catalog_note),
+            (self.controls.status, layout.status),
+        ];
+        for (control, rect) in pairs {
+            if control.is_null() {
+                continue;
+            }
+            unsafe {
+                MoveWindow(control, rect.x, rect.y, rect.width, rect.height, 1);
+            }
+        }
+    }
+
+    fn describe_window(&self) -> Result<SelfCheck, String> {
+        let mut client = RECT::default();
+        unsafe {
+            GetClientRect(self.window, &mut client);
+        }
+        let client_width = client.right - client.left;
+        let client_height = client.bottom - client.top;
+        let title = window_text(self.window);
+        if title != WINDOW_TITLE {
+            return Err(format!(
+                "window title is {title:?}, expected {WINDOW_TITLE:?}"
+            ));
+        }
+        self.icon.filter(|icon| !icon.is_null()).ok_or_else(|| {
+            "the window icon could not be created from the bundled .ico".to_owned()
+        })?;
+        let icon_sizes = icon::choose_image(icon::APP_ICON, 32)
+            .map(|image| (image.width, image.height))
+            .ok_or_else(|| "the bundled .ico has no usable image".to_owned())?;
+        let class_icon = unsafe { GetClassLongPtrW(self.window, -14) }; // GCLP_HICON
+        if class_icon == 0 {
+            return Err("the window class has no icon".to_owned());
+        }
+        if unsafe { SendMessageW(self.window, WM_GETICON, ICON_BIG as WPARAM, 0) } == 0 {
+            return Err("the window has no big icon".to_owned());
+        }
+        let mut controls = Vec::new();
+        let mut child = unsafe { GetWindow(self.window, GW_CHILD) };
+        while !child.is_null() {
+            let id = unsafe { GetDlgCtrlID(child) };
+            let style = unsafe { GetWindowLongPtrW(child, -16) } as u32; // GWL_STYLE
+            let tabstop = style & WS_TABSTOP != 0;
+            let mut rect = RECT::default();
+            unsafe {
+                GetWindowRect(child, &mut rect);
+            }
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            let inside = rect.left >= 0
+                && rect.top >= 0
+                && width > 0
+                && height > 0
+                && width <= client_width
+                && height <= client_height;
+            controls.push(CheckedControl {
+                id,
+                class: class_name(child),
+                tabstop,
+                text: window_text(child),
+                width,
+                height,
+                inside,
+            });
+            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+        }
+        let mut tab_order = Vec::new();
+        let mut current = unsafe { GetNextDlgTabItem(self.window, std::ptr::null_mut(), 0) };
+        // Tab navigation wraps around the controls, so stop when an identifier
+        // repeats rather than waiting for a null.
+        while !current.is_null() && tab_order.len() < 32 {
+            let id = unsafe { GetDlgCtrlID(current) };
+            if tab_order.contains(&id) {
+                break;
+            }
+            tab_order.push(id);
+            current = unsafe { GetNextDlgTabItem(self.window, current, 0) };
+        }
+        for control in &controls {
+            if !control.inside {
+                return Err(format!(
+                    "control {} {} ({}x{}) is outside the {}x{} client area",
+                    control.id,
+                    control.class,
+                    control.width,
+                    control.height,
+                    client_width,
+                    client_height
+                ));
+            }
+        }
+        if tab_order != TAB_ORDER {
+            return Err(format!(
+                "tab order is {tab_order:?}, expected {TAB_ORDER:?}"
+            ));
+        }
+        let icon_for_small =
+            unsafe { SendMessageW(self.window, WM_GETICON, ICON_SMALL as WPARAM, 0) };
+        if icon_for_small == 0 {
+            return Err("the window has no small icon".to_owned());
+        }
+        Ok(SelfCheck {
+            title,
+            scale: self.scale,
+            client_width,
+            client_height,
+            icon: icon_sizes,
+            tab_order,
+            controls,
+        })
+    }
+}
+
+/// What the smoke test checks about a built window.
+#[derive(Clone, Debug)]
+pub struct SelfCheck {
+    /// Window title including the package version.
+    pub title: String,
+    /// Scale the layout used (1.0 is 100%).
+    pub scale: f64,
+    /// Client width in physical pixels.
+    pub client_width: i32,
+    /// Client height in physical pixels.
+    pub client_height: i32,
+    /// Size of the embedded icon image in pixels.
+    pub icon: (u32, u32),
+    /// Control identifiers in tab order.
+    pub tab_order: Vec<i32>,
+    /// Every child control that was created.
+    pub controls: Vec<CheckedControl>,
+}
+
+/// One child control observed in the built window.
+#[derive(Clone, Debug)]
+pub struct CheckedControl {
+    /// Dialog control identifier.
+    pub id: i32,
+    /// Window class name.
+    pub class: String,
+    /// Whether the control accepts Tab focus.
+    pub tabstop: bool,
+    /// Current text.
+    pub text: String,
+    /// Width in physical pixels.
+    pub width: i32,
+    /// Height in physical pixels.
+    pub height: i32,
+    /// Whether the control lies inside the client area.
+    pub inside: bool,
+}
+
+impl fmt::Display for SelfCheck {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(formatter, "title={}", self.title)?;
+        writeln!(formatter, "scale={}", self.scale)?;
+        writeln!(
+            formatter,
+            "client={}x{}",
+            self.client_width, self.client_height
+        )?;
+        writeln!(formatter, "icon={}x{}", self.icon.0, self.icon.1)?;
+        writeln!(formatter, "tab_order={:?}", self.tab_order)?;
+        for control in &self.controls {
+            writeln!(
+                formatter,
+                "control id={} class={} tabstop={} size={}x{} inside={} text={:?}",
+                control.id,
+                control.class,
+                control.tabstop,
+                control.width,
+                control.height,
+                control.inside,
+                control.text
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn create_window(app: &mut App, visible: bool) -> Result<(), String> {
+    let class_name = wide(WINDOW_CLASS);
+    let title = wide(WINDOW_TITLE);
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        if instance.is_null() {
+            return Err("could not get the executable module handle".to_owned());
+        }
+        let cursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW as usize as *const u16);
+        let class = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: app.icon.unwrap_or(std::ptr::null_mut()),
+            hCursor: cursor,
+            hbrBackground: (15 + 1) as usize as *mut c_void,
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        if RegisterClassW(&class) == 0 {
+            // The class stays registered for the process; a second window in
+            // the same process (self-check after a launch) reuses it.
+            let error = windows_sys::Win32::Foundation::GetLastError();
+            if error != 1410 {
+                return Err(format!(
+                    "could not register the window class (error {error})"
+                ));
+            }
+        }
+        let mut style = window_style();
+        if visible {
+            style |= WS_VISIBLE;
+        }
+        let app_pointer = app as *mut App as *const c_void;
+        let window = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            style,
+            64,
+            64,
+            CLIENT_WIDTH,
+            CLIENT_HEIGHT,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            app_pointer,
+        );
+        if window.is_null() {
+            return Err("could not create the PromiliaEN window".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn window_style() -> WINDOW_STYLE {
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+}
+
+fn message_loop(app: &App) -> Result<ExitCode, String> {
+    let mut message = MSG::default();
+    loop {
+        let result = unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) };
+        if result == -1 {
+            return Err("the window message loop failed".to_owned());
+        }
+        if result == 0 {
+            break;
+        }
+        if message.message == WM_KEYDOWN && message.wParam as u32 == u32::from(VK_RETURN) {
+            if activate_focused_button() {
+                continue;
+            }
+        }
+        let handled = unsafe { IsDialogMessageW(app.window, &message) };
+        if handled == 0 {
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Press the focused button when Enter is pressed, so every action has a
+/// keyboard path in addition to Space.
+fn activate_focused_button() -> bool {
+    let focused = unsafe { GetFocus() };
+    if focused.is_null() {
+        return false;
+    }
+    if class_name(focused) != "Button" {
+        return false;
+    }
+    unsafe {
+        SendMessageW(focused, BM_CLICK, 0, 0);
+    }
+    true
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            WM_NCCREATE => {
+                let create = &*(lparam as *const CREATESTRUCTW);
+                SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
+                DefWindowProcW(window, message, wparam, lparam)
+            }
+            WM_CREATE => {
+                let app = app_pointer(window);
+                if !app.is_null() {
+                    (*app).startup(window);
+                }
+                0
+            }
+            WM_COMMAND => {
+                let id = (wparam & 0xffff) as i32;
+                let notification = ((wparam >> 16) & 0xffff) as u32;
+                let app = app_pointer(window);
+                if !app.is_null() && notification == BN_CLICKED && lparam != 0 {
+                    (*app).on_command(id);
+                }
+                0
+            }
+            WM_CTLCOLORSTATIC => {
+                let control = lparam as HWND;
+                let app = app_pointer(window);
+                let mut problem = false;
+                if !app.is_null() {
+                    let id = GetDlgCtrlID(control);
+                    problem = (id == ID_GAME_NOTE && (*app).game_problem.is_some())
+                        || (id == ID_CATALOG_NOTE && (*app).catalog_problem.is_some());
+                }
+                SetBkMode(wparam as *mut c_void, TRANSPARENT as i32);
+                if problem {
+                    SetTextColor(wparam as *mut c_void, NOTE_COLOR);
+                } else {
+                    SetTextColor(wparam as *mut c_void, GetSysColor(8)); // COLOR_WINDOWTEXT
+                }
+                GetSysColorBrush(15) as LRESULT // COLOR_BTNFACE
+            }
+            WM_DPICHANGED => {
+                let app = app_pointer(window);
+                if !app.is_null() {
+                    (*app).on_dpi_changed(wparam);
+                    // Use the rectangle Windows suggests for the new scale.
+                    let suggested = &*(lparam as *const RECT);
+                    SetWindowPos(
+                        window,
+                        std::ptr::null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                0
+            }
+            WM_CLOSE => {
+                DestroyWindow(window);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(window, message, wparam, lparam),
+        }
+    }
+}
+
+fn app_pointer(window: HWND) -> *mut App {
+    unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *mut App }
+}
+
+fn display_scale(window: HWND) -> f64 {
+    if let Ok(forced) = std::env::var("PROMILIAEN_GUI_SCALE") {
+        if let Ok(value) = forced.trim().parse::<f64>() {
+            if value.is_finite() && (0.5..=4.0).contains(&value) {
+                return value;
+            }
+        }
+    }
+    let dpi = if window.is_null() {
+        0
+    } else {
+        unsafe { GetDpiForWindow(window) }
+    };
+    let dpi = if dpi == 0 {
+        unsafe { GetDpiForSystem() }
+    } else {
+        dpi
+    };
+    if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
+}
+
+fn make_font(scale: f64, weight: u32) -> HFONT {
+    // 9 points at the current scale, expressed the way CreateFont expects.
+    let height = -((BODY_POINT_SIZE * scale * 96.0 / 72.0).round() as i32);
+    let face = wide("Segoe UI");
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            face.as_ptr(),
+        )
+    }
+}
+
+fn create_icon() -> Option<HICON> {
+    let image = icon::choose_image(icon::APP_ICON, 32)?;
+    let bytes = &icon::APP_ICON[image.offset..image.offset + image.length];
+    let handle = unsafe {
+        CreateIconFromResourceEx(
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            1,
+            0x0003_0000,
+            image.width as i32,
+            image.height as i32,
+            0,
+        )
+    };
+    (!handle.is_null()).then_some(handle)
+}
+
+fn static_style() -> WINDOW_STYLE {
+    WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX
+}
+
+fn edit_style() -> WINDOW_STYLE {
+    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | (ES_READONLY as u32) | (ES_AUTOHSCROLL as u32)
+}
+
+fn button_style() -> WINDOW_STYLE {
+    WS_CHILD | WS_VISIBLE | WS_TABSTOP
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_control(
+    parent: HWND,
+    instance: HINSTANCE,
+    id: i32,
+    class: &str,
+    text: &str,
+    style: WINDOW_STYLE,
+    rect: crate::gui::layout::Rect,
+) -> HWND {
+    let class = wide(class);
+    let text = wide(text);
+    unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            text.as_ptr(),
+            style,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            parent,
+            id as usize as *mut c_void,
+            instance,
+            std::ptr::null(),
+        )
+    }
+}
+
+unsafe fn set_text(control: HWND, text: &str) {
+    if control.is_null() {
+        return;
+    }
+    let text = wide(text);
+    unsafe {
+        SetWindowTextW(control, text.as_ptr());
+    }
+}
+
+fn window_text(window: HWND) -> String {
+    let mut buffer = vec![0u16; 1024];
+    let length = unsafe { GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if length <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buffer[..length as usize])
+}
+
+fn class_name(window: HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut buffer = vec![0u16; 128];
+    let length = unsafe { GetClassNameW(window, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if length <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buffer[..length as usize])
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn trim_nul(buffer: &[u16]) -> Vec<u16> {
+    let end = buffer
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(buffer.len());
+    buffer[..end].to_vec()
+}
+
+fn pick_folder(owner: HWND) -> Option<PathBuf> {
+    let title = wide("Select the folder that contains AzurPromiliaJP.exe");
+    let mut display = vec![0u16; 260];
+    let browse = BROWSEINFOW {
+        hwndOwner: owner,
+        pidlRoot: std::ptr::null_mut(),
+        pszDisplayName: display.as_mut_ptr(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
+        lpfn: None,
+        lParam: 0,
+        iImage: 0,
+    };
+    unsafe {
+        let id = SHBrowseForFolderW(&browse);
+        if id.is_null() {
+            return None;
+        }
+        let mut path = vec![0u16; 32768];
+        let ok = SHGetPathFromIDListW(id, path.as_mut_ptr());
+        CoTaskMemFree(id as *const c_void);
+        if ok == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&trim_nul(&path))))
+    }
+}
+
+fn pick_catalog(owner: HWND, initial: Option<&Path>) -> Option<PathBuf> {
+    let filter = wide_filter([
+        ("Translation catalog (*.csv)", "*.csv"),
+        ("All files (*.*)", "*.*"),
+    ]);
+    let title = wide("Select the translation CSV");
+    let mut buffer = vec![0u16; 32768];
+    if let Some(path) = initial {
+        let text = wide_path(path);
+        let length = (text.len() - 1).min(buffer.len() - 1);
+        buffer[..length].copy_from_slice(&text[..length]);
+    }
+    let initial_dir = initial
+        .and_then(|path| path.parent())
+        .map(wide_path)
+        .unwrap_or_default();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        hInstance: std::ptr::null_mut(),
+        lpstrFilter: filter.as_ptr(),
+        lpstrCustomFilter: std::ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        lpstrFileTitle: std::ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: if initial_dir.is_empty() {
+            std::ptr::null()
+        } else {
+            initial_dir.as_ptr()
+        },
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: std::ptr::null(),
+        lCustData: 0,
+        lpfnHook: None,
+        lpTemplateName: std::ptr::null(),
+        pvReserved: std::ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+    unsafe {
+        if GetOpenFileNameW(&mut dialog) == 0 {
+            return None;
+        }
+    }
+    Some(PathBuf::from(OsString::from_wide(&trim_nul(&buffer))))
+}
+
+fn wide_filter(entries: [(&str, &str); 2]) -> Vec<u16> {
+    let mut output = Vec::new();
+    for (name, pattern) in entries {
+        output.extend(name.encode_utf16());
+        output.push(0);
+        output.extend(pattern.encode_utf16());
+        output.push(0);
+    }
+    output.push(0);
+    output
+}
+
+/// Show a fatal startup error in a message box, for a double-clicked app that
+/// has no console to print to.
+pub fn show_error(message: &str) {
+    let text = wide(message);
+    let title = wide("PromiliaEN");
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
