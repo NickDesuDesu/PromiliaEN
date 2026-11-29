@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Reference implementation (old Rust + Node code) — local porting aid only
+reference/
+
+# Golden outputs and exports — contain game text, never commit
+data/golden/
+data/exports/
+data/_*.tmp.csv
+
+# Local secrets — keys come from environment variables only
+config/*.local.json
+
+# Game archives / fixtures — copyrighted, keep out of the repo
+*.bundle
+*.unity3d
+tests/fixtures/*
+!tests/fixtures/README.md
+
+# Build and scratch
+build/
+tmp/
+
+# Editor / OS noise
+.vscode/
+.idea/
+node_modules/
+Thumbs.db
+Desktop.ini
+
+AGENTS.md
+README-SETUP.md
+TASKS.md
