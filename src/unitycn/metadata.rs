@@ -129,12 +129,3 @@ fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, KeyError> {
     })?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    pub(crate) fn self_test_bytes() -> [u8; 20] {
-        SELF_TEST
-    }
-}

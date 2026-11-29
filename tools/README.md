@@ -57,6 +57,13 @@ routine uses. An optional local test compares the derived key's fingerprint
 with this baseline; set `PROMILIAEN_UNITY_KEY` (exactly 16 bytes) to override
 the derivation. The key is never written to disk.
 
+The optional bundle check parses, rebuilds, and reopens the real static UI
+bundle from `default_package` pack `l6id5lhgpsnucovamff5a.r`, bundle 369183,
+and falls back to `data/golden/static_ui_bundle.bin` when that pack is absent.
+The reference hint pack used by `static_ui.cjs` is not present in this build,
+so the capture was located with `static_ui.findTable`; see
+`data/golden/README.md` for its hashes.
+
 ## Sample catalog
 
 `data/strings.sample.csv` is maintained by hand. `tests/sample_catalog.rs`

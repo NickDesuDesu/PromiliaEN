@@ -50,6 +50,14 @@ impl UnityKey {
         Ok(Self { bytes })
     }
 
+    /// Build a key from raw bytes.
+    ///
+    /// Callers normally use [`resolve_key`]; this exists for tests and for
+    /// embedding a key that came from another trusted source.
+    pub fn from_bytes(bytes: [u8; KEY_LENGTH]) -> Self {
+        Self { bytes }
+    }
+
     /// The raw key bytes, for passing to a bundle codec.
     pub fn as_bytes(&self) -> &[u8; KEY_LENGTH] {
         &self.bytes
