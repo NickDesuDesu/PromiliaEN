@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use promiliaen::catalog;
 use promiliaen::config::{self, GameDirSource, ProcessEnvironment, resolve_game_dir};
-use promiliaen::game;
+use promiliaen::{carry, game};
 
 const USAGE: &str = "\
 PromiliaEN - offline translation patcher for Azur Promilia JP
@@ -16,10 +16,11 @@ Usage:
   promiliaen <command>
 
 Commands:
-  doctor                 Show the resolved game folder and check its layout
-  extract <output.csv>   Export the combined Japanese catalog
-  help                   Show this message
-  --version              Show the version
+  doctor                              Show the resolved game folder and check its layout
+  extract <output.csv>                Export the combined Japanese catalog
+  update <previous.csv> <output.csv>  Carry translations into a fresh catalog
+  help                                Show this message
+  --version                           Show the version
 
 Set PROMILIAEN_GAME_DIR, or save config/game.local.json with a \"game_dir\"
 member, to choose the folder that contains AzurPromiliaJP_Data.
@@ -53,6 +54,9 @@ fn run(args: &[OsString]) -> Result<ExitCode, String> {
         [command] if command == "doctor" => doctor().map(|()| ExitCode::SUCCESS),
         [command, output] if command == "extract" => {
             extract(Path::new(output)).map(|()| ExitCode::SUCCESS)
+        }
+        [command, previous, output] if command == "update" => {
+            update(Path::new(previous), Path::new(output)).map(|()| ExitCode::SUCCESS)
         }
         _ => Err(format!("unknown command or argument count\n\n{USAGE}")),
     }
@@ -112,8 +116,38 @@ fn check_install(game: &promiliaen::config::GameDir) -> Result<(), String> {
 fn extract(output: &Path) -> Result<(), String> {
     let game = resolve_game()?;
     check_install(&game)?;
-    let data = game.data_dir();
+    check_output(&game, output)?;
 
+    let extraction =
+        game::extract_installation(&game.data_dir()).map_err(|error| error.to_string())?;
+    let bytes = catalog::render(&extraction.rows);
+    write_file(output, &bytes)?;
+    println!("{}", extraction.stats);
+    println!("Wrote {}", output.display());
+    Ok(())
+}
+
+fn update(previous: &Path, output: &Path) -> Result<(), String> {
+    let game = resolve_game()?;
+    check_install(&game)?;
+    check_output(&game, output)?;
+
+    let previous_bytes = fs::read(previous)
+        .map_err(|error| format!("could not read {}: {error}", previous.display()))?;
+    let previous = catalog::read_combined(&previous_bytes)
+        .map_err(|error| format!("{}: {error}", previous.display()))?;
+    let extraction =
+        game::extract_installation(&game.data_dir()).map_err(|error| error.to_string())?;
+    let (rows, stats) = carry::carry(&extraction.rows, &previous.rows);
+    let bytes = catalog::render(&rows);
+    write_file(output, &bytes)?;
+    println!("{stats}");
+    println!("Wrote {}", output.display());
+    Ok(())
+}
+
+/// Refuse outputs that already exist or sit inside the game installation.
+fn check_output(game: &promiliaen::config::GameDir, output: &Path) -> Result<(), String> {
     let parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -139,20 +173,19 @@ fn extract(output: &Path) -> Result<(), String> {
             output.display()
         ));
     }
+    Ok(())
+}
 
-    let extraction = game::extract_installation(&data).map_err(|error| error.to_string())?;
-    let bytes = catalog::render(&extraction.rows);
+fn write_file(output: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(output)
         .map_err(|error| format!("could not create {}: {error}", output.display()))?;
-    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(output);
         return Err(format!("could not write {}: {error}", output.display()));
     }
-    println!("{}", extraction.stats);
-    println!("Wrote {}", output.display());
     Ok(())
 }
