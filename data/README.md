@@ -9,7 +9,8 @@
 - Kinds and their constraints:
   - `table` — `key` is `<table>:<id>`, `field` is blank.
   - `shared` — `key` is `shared:<table>:<id>[:<occurrence>]:<field>:<column>`
-    (occurrence only when the table repeats an id).
+    (occurrence only when the table repeats an id; `<column>` is the
+    zero-based string-column index recorded by the extractor).
   - `startup` — `table` must be `builtInLangString`, `field` must be `jp`,
     `key` must be `startup:<id>`.
   - `static_ui` — `table` must be `ast_staticTextKeyConfig`, `field` must be

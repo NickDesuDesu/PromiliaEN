@@ -122,7 +122,10 @@ fn sample_rows_follow_the_key_and_hash_rules() {
                 assert_eq!(table, parts[1], "line {line}");
                 assert_eq!(id, parts[2], "line {line}");
                 assert_eq!(field, shared_field, "line {line}");
-                assert!(!column.is_empty(), "line {line}");
+                assert!(
+                    !column.is_empty() && column.bytes().all(|byte| byte.is_ascii_digit()),
+                    "line {line}: column must be a numeric index"
+                );
                 if let Some(occurrence) = occurrence {
                     assert!(
                         !occurrence.is_empty()
