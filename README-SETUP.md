@@ -124,3 +124,14 @@ T-016 adds a Rust batch translation command. It processes blank translations, ap
   <https://github.com/deepseek-ai/deepseek-harness>
 - Quickstart (workspace setup, model config):
   <https://deepseek-harness.github.io/deepseek-harness/en/guide/quickstart>
+
+## Release
+
+Run the full checks, tag the tested version, and push the tag with:
+
+```powershell
+powershell -File scripts/release.ps1 -DryRun   # checks only; prints the tag commands
+powershell -File scripts/release.ps1           # checks, tag, and push
+```
+
+A real release requires a clean working tree and does not reuse an existing tag. The dry run never creates or pushes a tag, so it is safe from a clean checkout.

@@ -6,8 +6,7 @@ Build each capability in Rust. The acceptance criteria describe observable behav
 
 ## To do
 
-- [ ] **T-016 — Prepare a release.** Add `scripts/release.ps1` to run the full checks, tag the tested version, and push the tag.
-      **Done when** dry-run mode works from a clean checkout without creating or pushing a tag.
+(none)
 
 ## In progress
 
@@ -60,6 +59,9 @@ Build each capability in Rust. The acceptance criteria describe observable behav
 - [x] **T-015 — Apply translations through staging.** `src/apply.rs` builds patched outputs under a build directory: table cells are rewritten against an extended VString pool and re-encoded into their wrapped archives with updated manifests and hashes, startup translations replace the TextAsset, and static UI translations reuse the T-013 staging path. `install` backs up every destination, records expected installed hashes before writing, verifies each file, and `restore` uses the backup preflight. The CLI exposes `apply <catalog.csv>` and `restore`.
       **Decisions:** The gameplay writer handles `table` rows only; this build extracts no shared rows, and a catalog with shared-row translations is rejected with a clear error instead of being ignored. Each unique translation is appended to the pool and the cell points at the new key, leaving original pool data untouched. Raw gameplay packs are located by their known names for the supported revision, the same approach used by T-002/T-013. Build outputs mirror game-relative paths, and install refuses to overwrite an existing backup. A successful CLI restore removes the backup so another apply can run; interrupted installs stay recoverable because expected hashes are recorded before writes and the preflight accepts either original or installed bytes.
       **Verified:** A synthetic end-to-end CLI test applies two table translations and one startup translation, extracts the patched game to confirm the installed text, restores, and compares every original file byte-for-byte. A second test stops an install after one file and restores every original; a stale catalog row fails before anything is installed. Static UI staging, the real bundle round trip, the full extraction baseline, and the release-independent suite all pass.
+- [x] **T-016 — Prepare a release.** `scripts/release.ps1` runs the full check, reads the version from `Cargo.toml`, and either prints the tag/push commands (`-DryRun`) or creates and pushes `v<version>`. A real release requires a clean working tree and refuses an existing tag; the dry run never creates or pushes a tag.
+      **Decisions:** The tag name comes from the package version so the queue and build agree on one tested version. `-DryRun` still runs the full checks, because the point is to test the release candidate, not just print commands. The remote defaults to `origin` and can be overridden for a fork. Dirty trees are only a warning in dry-run; a real release stops before tagging.
+      **Verified:** The dry run passed in this workspace (`v0.1.0`) and created no tag. It also passed in a fresh clone of the release commit with no game, config, reference, or local captures: the optional tests reported skips, the check exited 0, and `git tag` stayed empty.
 
 ## Blocked
 
@@ -67,4 +69,22 @@ Build each capability in Rust. The acceptance criteria describe observable behav
 
 ## Session log
 
-(none yet)
+All queued tasks T-001 through T-016 are complete; nothing is blocked. The Rust
+package now extracts, updates, stages, installs, and restores the translation
+set without Node, Python, the reference app, or the old workers.
+
+Where results were compared, the Rust output matches the local reference
+extraction byte-for-byte at revision 3283940: 176,513 table rows, 0 shared rows
+(503 unsupported shared tables skipped), 113 startup rows, and 3,573 static UI
+rows. Captures and reproducible commands are in `tools/README.md` and the
+git-ignored `data/golden/` directory. The native UnityCN key derivation matches
+the private key fingerprint.
+
+Intentional differences and current limits are recorded under the tasks:
+the sample catalog's shared column segments were corrected to numeric indexes;
+the original bundle's little-endian LZ4 match offsets were fixed; apply handles
+table, startup, and static UI rows, and rejects shared-row translations because
+this supported build extracts none. Static UI and raw gameplay packs are located
+by their known names for the supported revision, so a different game build needs
+new signatures or discovery rather than a silent guess. The release script has
+only been exercised in dry-run mode; no tag was pushed from this session.
