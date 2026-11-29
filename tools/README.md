@@ -51,8 +51,11 @@ SHA-256
 `caff136a543c1e0f4ded53b6afc818fbe5efa79193a8bbf250467beb3235f4cb`;
 re-running the extraction reproduced that hash. `data/golden/key_selftest.txt`
 records the redacted self-test (exit 0, `[+] selftest PASS`) and the printed
-key's SHA-256, which T-011's optional local test compares against. The key is
-never written to disk.
+key's SHA-256. The Rust patcher derives the same key natively (`src/unitycn`):
+it locates the game's decoder by signature and runs only the instructions that
+routine uses. An optional local test compares the derived key's fingerprint
+with this baseline; set `PROMILIAEN_UNITY_KEY` (exactly 16 bytes) to override
+the derivation. The key is never written to disk.
 
 ## Sample catalog
 
