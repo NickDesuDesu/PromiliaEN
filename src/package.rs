@@ -348,14 +348,14 @@ impl fmt::Display for PackageLayer {
 pub struct Package {
     package: String,
     layer: PackageLayer,
+    revision: u64,
     manifest_path: PathBuf,
     pack_dirs: Vec<PathBuf>,
 }
 
 impl Package {
-    /// Find the newest manifest for `package` under `data_dir`
-    /// (`AzurPromiliaJP_Data`), preferring the update cache on a tie.
-    pub fn open(data_dir: &Path, package: &str) -> Result<Self, PackageError> {
+    /// Find every manifest-bearing layer for `package`, update cache first.
+    pub fn layers(data_dir: &Path, package: &str) -> Result<Vec<Self>, PackageError> {
         let valid_name = !package.is_empty()
             && package
                 .bytes()
@@ -370,41 +370,51 @@ impl Package {
         let base_dir = data_dir.join("StreamingAssets").join(".res").join(package);
         let update_manifests = update_dir.join("ManifestFiles");
 
-        let mut candidates = Vec::new();
+        let mut layers = Vec::new();
         if let Some((revision, manifest_path)) = newest_manifest(&update_manifests, package)? {
-            candidates.push((
+            layers.push(Self {
+                package: package.to_owned(),
+                layer: PackageLayer::Update,
                 revision,
-                Package {
-                    package: package.to_owned(),
-                    layer: PackageLayer::Update,
-                    manifest_path,
-                    pack_dirs: vec![update_dir.join("BundleFiles"), base_dir.clone()],
-                },
-            ));
+                manifest_path,
+                pack_dirs: vec![update_dir.join("BundleFiles"), base_dir.clone()],
+            });
         }
         if let Some((revision, manifest_path)) = newest_manifest(&base_dir, package)? {
-            candidates.push((
+            layers.push(Self {
+                package: package.to_owned(),
+                layer: PackageLayer::Base,
                 revision,
-                Package {
-                    package: package.to_owned(),
-                    layer: PackageLayer::Base,
-                    manifest_path,
-                    pack_dirs: vec![base_dir.clone()],
-                },
-            ));
+                manifest_path,
+                pack_dirs: vec![base_dir.clone()],
+            });
         }
 
-        candidates
-            .into_iter()
-            .max_by(|(left_revision, left), (right_revision, right)| {
-                left_revision
-                    .cmp(right_revision)
-                    .then(layer_rank(left.layer).cmp(&layer_rank(right.layer)))
-            })
-            .map(|(_, package)| package)
-            .ok_or_else(|| PackageError::MissingManifest {
+        if layers.is_empty() {
+            return Err(PackageError::MissingManifest {
                 package: package.to_owned(),
                 searched: vec![update_manifests, base_dir],
+            });
+        }
+        Ok(layers)
+    }
+
+    /// Find the newest manifest for `package` under `data_dir`
+    /// (`AzurPromiliaJP_Data`), preferring the update cache on a tie.
+    pub fn open(data_dir: &Path, package: &str) -> Result<Self, PackageError> {
+        Self::layers(data_dir, package)?
+            .into_iter()
+            .max_by(|left, right| {
+                left.revision
+                    .cmp(&right.revision)
+                    .then(layer_rank(left.layer).cmp(&layer_rank(right.layer)))
+            })
+            .ok_or_else(|| PackageError::MissingManifest {
+                package: package.to_owned(),
+                searched: vec![
+                    data_dir.join(".res").join(package).join("ManifestFiles"),
+                    data_dir.join("StreamingAssets").join(".res").join(package),
+                ],
             })
     }
 
@@ -416,6 +426,11 @@ impl Package {
     /// Layer that supplied the selected manifest.
     pub fn layer(&self) -> PackageLayer {
         self.layer
+    }
+
+    /// Numeric revision from the selected manifest's file name.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Path of the selected manifest.
@@ -432,6 +447,41 @@ impl Package {
     pub fn manifest(&self) -> Result<Manifest, PackageError> {
         let bytes = read_file(&self.manifest_path)?;
         Manifest::parse(&bytes)
+    }
+
+    /// Resolve the pack file that holds `bundle` without reading its bytes.
+    pub fn bundle_path(
+        &self,
+        manifest: &Manifest,
+        bundle: &BundleEntry,
+    ) -> Result<PathBuf, PackageError> {
+        let pack = manifest
+            .pack(bundle.pack_index)
+            .ok_or_else(|| PackageError::InvalidBundle {
+                index: bundle.index,
+                detail: format!(
+                    "refers to pack {}, which is not in the manifest",
+                    bundle.pack_index
+                ),
+            })?;
+        let end =
+            bundle
+                .offset
+                .checked_add(bundle.size)
+                .ok_or_else(|| PackageError::InvalidBundle {
+                    index: bundle.index,
+                    detail: "size and offset overflow".to_owned(),
+                })?;
+        if end > pack.size {
+            return Err(PackageError::InvalidBundle {
+                index: bundle.index,
+                detail: format!(
+                    "range {}..{end} exceeds pack {} ({} bytes)",
+                    bundle.offset, pack.name, pack.size
+                ),
+            });
+        }
+        self.pack_path(pack)
     }
 
     /// Read the bytes of `bundle` from the pack that contains it.

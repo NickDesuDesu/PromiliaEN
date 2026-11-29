@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod codec;
 pub mod config;
 pub mod extract;
+pub mod game;
 pub mod package;
 pub mod pool;
 pub mod tables;

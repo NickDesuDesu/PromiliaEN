@@ -167,6 +167,7 @@ fn help_and_version_describe_the_command_line() {
 
     let help = success(&run(temp.path(), None, &["--help"]));
     assert!(help.contains("doctor"), "{help}");
+    assert!(help.contains("extract"), "{help}");
     assert!(help.contains("Usage:"), "{help}");
 
     let version = success(&run(temp.path(), None, &["--version"]));
@@ -180,7 +181,7 @@ fn help_and_version_describe_the_command_line() {
 fn unknown_commands_fail_with_the_usage_text() {
     let temp = TempDir::new().expect("temp directory");
 
-    let text = failure(&run(temp.path(), None, &["extract"]));
+    let text = failure(&run(temp.path(), None, &["install"]));
 
     assert!(text.contains("unknown command"), "{text}");
     assert!(text.contains("Usage:"), "{text}");

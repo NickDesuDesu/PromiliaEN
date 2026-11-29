@@ -1,9 +1,13 @@
 use std::env;
 use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use promiliaen::config::{self, GameDir, GameDirSource, ProcessEnvironment, resolve_game_dir};
+use promiliaen::catalog;
+use promiliaen::config::{self, GameDirSource, ProcessEnvironment, resolve_game_dir};
+use promiliaen::game;
 
 const USAGE: &str = "\
 PromiliaEN - offline translation patcher for Azur Promilia JP
@@ -12,9 +16,10 @@ Usage:
   promiliaen <command>
 
 Commands:
-  doctor      Show the resolved game folder and check the installation layout
-  help        Show this message
-  --version   Show the version
+  doctor                 Show the resolved game folder and check its layout
+  extract <output.csv>   Export the combined Japanese catalog
+  help                   Show this message
+  --version              Show the version
 
 Set PROMILIAEN_GAME_DIR, or save config/game.local.json with a \"game_dir\"
 member, to choose the folder that contains AzurPromiliaJP_Data.
@@ -46,6 +51,9 @@ fn run(args: &[OsString]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         [command] if command == "doctor" => doctor().map(|()| ExitCode::SUCCESS),
+        [command, output] if command == "extract" => {
+            extract(Path::new(output)).map(|()| ExitCode::SUCCESS)
+        }
         _ => Err(format!("unknown command or argument count\n\n{USAGE}")),
     }
 }
@@ -56,10 +64,13 @@ fn is_help(command: &OsString) -> bool {
         .is_some_and(|text| matches!(text, "help" | "--help" | "-h"))
 }
 
-fn doctor() -> Result<(), String> {
+fn resolve_game() -> Result<promiliaen::config::GameDir, String> {
     let config_path = Path::new(config::CONFIG_PATH);
-    let game =
-        resolve_game_dir(config_path, &ProcessEnvironment).map_err(|error| error.to_string())?;
+    resolve_game_dir(config_path, &ProcessEnvironment).map_err(|error| error.to_string())
+}
+
+fn doctor() -> Result<(), String> {
+    let game = resolve_game()?;
 
     println!("Game folder: {}", game.root().display());
     match game.source() {
@@ -77,7 +88,7 @@ fn doctor() -> Result<(), String> {
 /// Explain what is wrong with a resolved folder before any task tries to read
 /// it. The two common mistakes are a stale path and a folder that is not the
 /// game root.
-fn check_install(game: &GameDir) -> Result<(), String> {
+fn check_install(game: &promiliaen::config::GameDir) -> Result<(), String> {
     if !game.root().is_dir() {
         return Err(format!(
             "the game folder {} does not exist. Set {} or {} to the folder that contains {}.",
@@ -95,5 +106,53 @@ fn check_install(game: &GameDir) -> Result<(), String> {
             data.display()
         ));
     }
+    Ok(())
+}
+
+fn extract(output: &Path) -> Result<(), String> {
+    let game = resolve_game()?;
+    check_install(&game)?;
+    let data = game.data_dir();
+
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = fs::canonicalize(parent).map_err(|error| {
+        format!(
+            "the output folder {} is not available: {error}",
+            parent.display()
+        )
+    })?;
+    let root = fs::canonicalize(game.root()).map_err(|error| {
+        format!(
+            "the game folder {} is not available: {error}",
+            game.root().display()
+        )
+    })?;
+    if parent.starts_with(&root) {
+        return Err("choose an output file outside the game installation".to_owned());
+    }
+    if output.exists() {
+        return Err(format!(
+            "{} already exists. Choose a new output file.",
+            output.display()
+        ));
+    }
+
+    let extraction = game::extract_installation(&data).map_err(|error| error.to_string())?;
+    let bytes = catalog::render(&extraction.rows);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|error| format!("could not create {}: {error}", output.display()))?;
+    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(output);
+        return Err(format!("could not write {}: {error}", output.display()));
+    }
+    println!("{}", extraction.stats);
+    println!("Wrote {}", output.display());
     Ok(())
 }

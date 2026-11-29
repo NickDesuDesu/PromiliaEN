@@ -94,6 +94,15 @@ instead. Continue with the next task until none remain or you are blocked.
 
 Review completed work with `git log -p`. After T-001, run `powershell -File scripts/check.ps1` from the project root to check formatting and run the Rust tests.
 
+## Command line
+
+Run the built binary with `cargo run --locked -- <command>`:
+
+- `doctor` shows the resolved game folder, where that setting came from, and checks that `AzurPromiliaJP_Data` exists.
+- `extract <output.csv>` writes the combined Japanese catalog for the configured installation. Choose a new file outside the game folder; the command refuses to overwrite an existing catalog or write inside the installation.
+
+The game folder resolves from `PROMILIAEN_GAME_DIR`, else `config/game.local.json`.
+
 ## Reviewing changes
 
 - Each finished task should include its tests and queue update. Write the commit subject as a short description of the change, such as `Keep translations when a game update moves a row`. Add a body if a reviewer needs to know why.
