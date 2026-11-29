@@ -5,8 +5,11 @@
 //! operation runs from this crate alone, without the old application,
 //! Node.js, or Python.
 
+pub mod catalog;
 pub mod codec;
 pub mod config;
+pub mod extract;
 pub mod package;
 pub mod pool;
 pub mod tables;
+pub mod unity;
