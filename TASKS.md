@@ -6,8 +6,6 @@ Build each capability in Rust. The acceptance criteria describe observable behav
 
 ## To do
 
-- [ ] **T-005 — Read pools and language tables.** Support VString pools, the LRGB1001 index, and per-language tables.
-      **Done when** synthetic fixtures verify the language selection, offsets, and decoded strings, including a malformed input case.
 - [ ] **T-006 — Extract catalog rows.** Export table, shared, and startup rows using the documented keys, occurrence handling, and CSV encoding.
       **Done when** synthetic inputs produce the expected keys, quoted cells, placeholders, and exact header.
 - [ ] **T-007 — Verify extraction through the CLI.** Provide a Rust `extract` command. Compare the output for the same revision and feature set against the local baseline. Include static UI in the comparison once T-013 lands.
@@ -49,6 +47,9 @@ Build each capability in Rust. The acceptance criteria describe observable behav
 - [x] **T-004 — Decode wrapped package data.** `src/codec.rs` recovers the one-mebibyte XOR mask from a group of wrapped `.r` archives and decodes whole archives or absolute slices. Recovery reproduces the reference algorithm: per-slice peak histograms, unique sample alignment, a voted base block, and a single valid rotation schedule.
       **Decisions:** Mask slices are recovered in chunks of eight, so histograms stay near 32 MB while every payload byte is visited once; the reference's 256 passes are mathematically identical but much slower. Tie-breaking (first maximum for the anchor and peaks, first-best shift) follows the reference so both tools decode the same bytes. No mask or key is stored: it is derived per wrapper group, and `decode_slice` rejects ranges inside the 4120-byte header.
       **Verified:** A synthetic 4 MiB fixture with a self-describing rotation schedule recovers exactly the constructed mask and decodes to the expected plaintext and sub-slices, with error cases for empty samples, short or unwrapped files, and out-of-range slices. The optional local test reads the real 134 MB pool pack (staged baseline first, installed cache second), recovers the codec, and validates the pool header and its `vstring.bytes` identity string; it reports a skip when neither copy exists.
+- [x] **T-005 — Read pools and language tables.** `src/pool.rs` parses VString pools (20-byte header at `hash_size`, absolute offset table, negative-length empty strings, UTF-8 validation). `src/tables.rs` parses the base and per-language LRGB1001 indexes, validates names, codes, duplicates, marker placement, and table ranges, selects Japanese (`jp`, then `ja`, then `ja-JP`), and reads a table's header, schema sections, stride/id footer, and records.
+      **Decisions:** Index entries keep archive order in vectors rather than maps, because the reference extractor's row order follows the index and T-006's baseline comparison depends on it. Absolute stored table/string offsets are converted to payload offsets after bounds checks, so callers never add the wrapper header themselves. The table header keeps the reference's 36-byte base before the schema sections (four reserved bytes follow the section sizes); record extents must fill the blob exactly. Japanese selection mirrors the reference fallback order.
+      **Verified:** Synthetic fixtures cover pool lookups, empty entries, bad keys/offsets/UTF-8, index offsets, duplicate names and languages, Japanese fallback and absence, missing markers, truncated indexes, and bad record extents. An optional local test recovers and decodes the real pool (identity `Assets/.../vstring.bytes`) and the real table archive (`jp` selected, first Japanese table reports two columns, stride 12, and records), skipping visibly when the game is not present.
 
 ## Blocked
 
