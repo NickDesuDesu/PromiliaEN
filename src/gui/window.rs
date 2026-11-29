@@ -15,6 +15,7 @@ use std::fmt;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -26,14 +27,14 @@ use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
     GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_RETURN};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, VK_RETURN};
 use windows_sys::Win32::UI::Shell::{
     BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
     SHGetPathFromIDListW,
@@ -44,13 +45,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GW_HWNDNEXT, GWLP_USERDATA, GetClassLongPtrW, GetClientRect, GetDlgCtrlID, GetMessageW,
     GetNextDlgTabItem, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, ICON_BIG,
     ICON_SMALL, IDC_ARROW, IsDialogMessageW, LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
-    MoveWindow, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    UnregisterClassW, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_GETICON, WM_KEYDOWN, WM_NCCREATE, WM_SETFONT, WM_SETICON, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, UnregisterClassW, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_GETICON, WM_KEYDOWN, WM_NCCREATE, WM_SETFONT,
+    WM_SETICON, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::config::ProcessEnvironment;
@@ -58,6 +59,8 @@ use crate::gui::icon;
 use crate::gui::layout::{CLIENT_HEIGHT, CLIENT_WIDTH, Layout};
 use crate::gui::settings::{self, Settings};
 use crate::gui::validate::{self, CatalogFile, GameFolder, Problem};
+use crate::ops::{BackupLocation, Store};
+use crate::unitycn::{self, KeyError};
 
 const WINDOW_CLASS: &str = "PromiliaEN.MainWindow";
 const WINDOW_TITLE: &str = concat!("PromiliaEN - ", env!("CARGO_PKG_VERSION"));
@@ -71,14 +74,14 @@ const ID_CATALOG_HEADING: i32 = 110;
 const ID_CATALOG_PATH: i32 = 111;
 const ID_CATALOG_BROWSE: i32 = 112;
 const ID_CATALOG_NOTE: i32 = 113;
+const ID_EXTRACT: i32 = 121;
+const ID_UPDATE: i32 = 122;
+const ID_INSTALL_HEADING: i32 = 130;
+const ID_INSTALL_NOTE: i32 = 131;
+const ID_INSTALL: i32 = 132;
+const ID_RESTORE: i32 = 133;
 const ID_STATUS: i32 = 201;
-
-const TAB_ORDER: [i32; 4] = [
-    ID_GAME_PATH,
-    ID_GAME_BROWSE,
-    ID_CATALOG_PATH,
-    ID_CATALOG_BROWSE,
-];
+const WM_APP_TASK_DONE: u32 = 0x8000 + 1;
 
 const NOTE_COLOR: u32 = 164; // RGB(164, 0, 0), dark red.
 
@@ -155,10 +158,51 @@ struct App {
     catalog_problem: Option<Problem>,
     settings_warning: Option<String>,
     save_problem: Option<String>,
+    backup: Option<BackupLocation>,
+    readiness_problem: Option<String>,
+    busy: Option<&'static str>,
+    pending: Option<Arc<Mutex<Option<TaskOutcome>>>>,
+    last_message: Option<String>,
     status: String,
 }
 
 type HICON = *mut c_void;
+
+/// A background task started from the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskKind {
+    Extract,
+    Update,
+    Apply,
+    Restore,
+}
+
+impl TaskKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Extract => "Extract CSV",
+            Self::Update => "Update CSV",
+            Self::Apply => "Install Translation",
+            Self::Restore => "Restore Original Files",
+        }
+    }
+
+    fn progress(self) -> &'static str {
+        match self {
+            Self::Extract => "Extracting the Japanese catalog...",
+            Self::Update => "Carrying translations into a new catalog...",
+            Self::Apply => "Installing the translation...",
+            Self::Restore => "Restoring the original files...",
+        }
+    }
+}
+
+/// What a background task produced, handed back through the window queue.
+struct TaskOutcome {
+    kind: TaskKind,
+    result: Result<String, String>,
+    selected_csv: Option<PathBuf>,
+}
 
 #[derive(Clone, Copy, Default)]
 struct Controls {
@@ -170,6 +214,12 @@ struct Controls {
     catalog_path: HWND,
     catalog_browse: HWND,
     catalog_note: HWND,
+    extract: HWND,
+    update: HWND,
+    install_heading: HWND,
+    install_note: HWND,
+    install: HWND,
+    restore: HWND,
     status: HWND,
 }
 
@@ -196,6 +246,11 @@ impl App {
             catalog_problem: None,
             settings_warning: loaded.warning,
             save_problem: None,
+            backup: None,
+            readiness_problem: None,
+            busy: None,
+            pending: None,
+            last_message: None,
             status: String::new(),
         };
         app.refresh_validation();
@@ -368,6 +423,60 @@ impl App {
                 static_style(),
                 layout.catalog_note,
             );
+            self.controls.extract = create_control(
+                parent,
+                instance,
+                ID_EXTRACT,
+                "BUTTON",
+                "Extract CSV",
+                button_style(),
+                layout.extract,
+            );
+            self.controls.update = create_control(
+                parent,
+                instance,
+                ID_UPDATE,
+                "BUTTON",
+                "Update CSV",
+                button_style(),
+                layout.update,
+            );
+            self.controls.install_heading = create_control(
+                parent,
+                instance,
+                ID_INSTALL_HEADING,
+                "STATIC",
+                "Step 3 — Install Translation",
+                static_style(),
+                layout.install_heading,
+            );
+            self.controls.install_note = create_control(
+                parent,
+                instance,
+                ID_INSTALL_NOTE,
+                "STATIC",
+                "Close the game and launcher before installing.",
+                static_style(),
+                layout.install_note,
+            );
+            self.controls.install = create_control(
+                parent,
+                instance,
+                ID_INSTALL,
+                "BUTTON",
+                "Install Translation",
+                button_style(),
+                layout.install,
+            );
+            self.controls.restore = create_control(
+                parent,
+                instance,
+                ID_RESTORE,
+                "BUTTON",
+                "Restore Original Files",
+                button_style(),
+                layout.restore,
+            );
             self.controls.status = create_control(
                 parent,
                 instance,
@@ -390,6 +499,12 @@ impl App {
     fn order_controls(&self) {
         let reading_order = [
             self.controls.status,
+            self.controls.restore,
+            self.controls.install,
+            self.controls.install_note,
+            self.controls.install_heading,
+            self.controls.update,
+            self.controls.extract,
             self.controls.catalog_note,
             self.controls.catalog_browse,
             self.controls.catalog_path,
@@ -427,6 +542,12 @@ impl App {
             (self.controls.catalog_path, self.body_font),
             (self.controls.catalog_browse, self.body_font),
             (self.controls.catalog_note, self.body_font),
+            (self.controls.extract, self.body_font),
+            (self.controls.update, self.body_font),
+            (self.controls.install_heading, self.heading_font),
+            (self.controls.install_note, self.body_font),
+            (self.controls.install, self.body_font),
+            (self.controls.restore, self.body_font),
             (self.controls.status, self.body_font),
         ];
         for (control, font) in fonts {
@@ -456,15 +577,43 @@ impl App {
                 Err(problem) => self.catalog_problem = Some(problem),
             }
         }
+        self.refresh_readiness();
+    }
+
+    /// Look for a backup that belongs to the selected installation.
+    fn refresh_readiness(&mut self) {
+        self.backup = None;
+        self.readiness_problem = None;
+        let Some(game) = &self.game else {
+            return;
+        };
+        let store = match Store::from_environment(&ProcessEnvironment) {
+            Ok(store) => store,
+            Err(error) => {
+                self.readiness_problem = Some(error.to_string());
+                return;
+            }
+        };
+        let installation = store.installation(&game.root);
+        match installation.backup_location() {
+            Ok(location) => self.backup = location,
+            Err(error) => self.readiness_problem = Some(error.to_string()),
+        }
     }
 
     fn describe_status(&self) -> String {
         let mut lines = Vec::new();
+        if let Some(message) = &self.last_message {
+            lines.push(message.clone());
+        }
         if let Some(problem) = &self.game_problem {
             lines.push(problem.detail.clone());
         }
         if let Some(problem) = &self.catalog_problem {
             lines.push(problem.detail.clone());
+        }
+        if let Some(problem) = &self.readiness_problem {
+            lines.push(problem.clone());
         }
         if let Some(warning) = &self.settings_warning {
             lines.push(warning.clone());
@@ -476,10 +625,18 @@ impl App {
             match (&self.game, &self.catalog) {
                 (Some(game), Some(catalog)) => {
                     lines.push(format!("{} {}", game.summary(), catalog.summary()));
+                    if self.backup.is_some() {
+                        lines
+                            .push("A backup of the original files is ready to restore.".to_owned());
+                    } else {
+                        lines.push("Game folder and translation CSV are ready.".to_owned());
+                    }
                 }
                 (Some(game), None) => {
                     lines.push(game.summary());
-                    lines.push("Choose your translation CSV in Step 2.".to_owned());
+                    lines.push(
+                        "Extract a CSV, or choose your translation CSV in Step 2.".to_owned(),
+                    );
                 }
                 (None, Some(catalog)) => {
                     lines.push(catalog.summary());
@@ -516,13 +673,43 @@ impl App {
             .as_ref()
             .map(|problem| problem.short.clone())
             .unwrap_or_default();
+        let install_note = if self.game.is_none() {
+            "Choose a valid game folder first."
+        } else if self.catalog.is_none() {
+            "Choose a valid translation CSV first."
+        } else if self.backup.is_some() {
+            "Original files are backed up. Restore them before installing again."
+        } else {
+            "Close the game and launcher before installing."
+        };
         self.status = self.describe_status();
         unsafe {
             set_text(self.controls.game_path, &game_path);
             set_text(self.controls.game_note, &game_note);
             set_text(self.controls.catalog_path, &catalog_path);
             set_text(self.controls.catalog_note, &catalog_note);
+            set_text(self.controls.install_note, install_note);
             set_text(self.controls.status, &self.status);
+        }
+        self.refresh_enabled();
+    }
+
+    /// Enable only the actions that make sense for the current selections.
+    fn refresh_enabled(&self) {
+        let busy = self.busy.is_some();
+        let game = self.game.is_some();
+        let catalog = self.catalog.is_some();
+        let backup = self.backup.is_some();
+        unsafe {
+            EnableWindow(self.controls.extract, (!busy && game) as i32);
+            EnableWindow(self.controls.update, (!busy && game && catalog) as i32);
+            EnableWindow(
+                self.controls.install,
+                (!busy && game && catalog && !backup) as i32,
+            );
+            EnableWindow(self.controls.restore, (!busy && game && backup) as i32);
+            EnableWindow(self.controls.game_browse, (!busy) as i32);
+            EnableWindow(self.controls.catalog_browse, (!busy) as i32);
         }
     }
 
@@ -531,6 +718,7 @@ impl App {
             return;
         };
         self.settings.game_dir = Some(folder);
+        self.last_message = None;
         self.save_problem = self.persist();
         self.refresh_validation();
         self.refresh_controls();
@@ -541,11 +729,122 @@ impl App {
             return;
         };
         self.settings.translation_csv = Some(csv);
+        self.last_message = None;
         self.save_problem = self.persist();
         self.refresh_validation();
         self.refresh_controls();
     }
 
+    /// Ask for an output file, refusing one that already exists so the
+    /// previous catalog is never replaced.
+    fn ask_save_path(&mut self, title: &str, default_name: &str) -> Option<PathBuf> {
+        let initial = self
+            .settings
+            .translation_csv
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok());
+        let Some(picked) = pick_save_path(self.window, title, default_name, initial.as_deref())
+        else {
+            return None;
+        };
+        if picked.exists() {
+            self.last_message = Some(format!(
+                "{} already exists. Choose a new output file; the existing file was not changed.",
+                picked.display()
+            ));
+            self.refresh_controls();
+            return None;
+        }
+        self.last_message = None;
+        Some(picked)
+    }
+
+    fn start_task(&mut self, kind: TaskKind, output: Option<PathBuf>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(game) = self.game.clone() else {
+            self.last_message = Some("Choose a valid game folder first.".to_owned());
+            self.refresh_controls();
+            return;
+        };
+        let catalog_path = self.settings.translation_csv.clone();
+        if matches!(kind, TaskKind::Update | TaskKind::Apply) && catalog_path.is_none() {
+            self.last_message = Some("Choose a translation CSV first.".to_owned());
+            self.refresh_controls();
+            return;
+        }
+        let window_address = self.window as isize;
+        let pending = Arc::new(Mutex::new(None));
+        self.pending = Some(Arc::clone(&pending));
+        self.busy = Some(kind.progress());
+        self.last_message = Some(kind.progress().to_owned());
+        self.refresh_controls();
+        std::thread::spawn(move || {
+            let result = run_task(kind, &game, catalog_path.as_deref(), output.as_deref());
+            let selected_csv = if result.is_ok() { output } else { None };
+            if let Ok(mut slot) = pending.lock() {
+                *slot = Some(TaskOutcome {
+                    kind,
+                    result,
+                    selected_csv,
+                });
+            }
+            unsafe {
+                PostMessageW(window_address as HWND, WM_APP_TASK_DONE, 0, 0);
+            }
+        });
+    }
+
+    fn finish_task(&mut self) {
+        let outcome = self
+            .pending
+            .take()
+            .and_then(|pending| pending.lock().ok().and_then(|mut slot| slot.take()));
+        self.busy = None;
+        if let Some(outcome) = outcome {
+            match outcome.result {
+                Ok(message) => {
+                    if let Some(path) = outcome.selected_csv {
+                        self.settings.translation_csv = Some(path);
+                        self.save_problem = self.persist();
+                    }
+                    self.last_message = Some(message);
+                }
+                Err(error) => {
+                    self.last_message = Some(format!("{} failed: {error}", outcome.kind.label()));
+                }
+            }
+            self.refresh_validation();
+        }
+        self.refresh_controls();
+    }
+
+    fn on_command(&mut self, id: i32) {
+        match id {
+            ID_GAME_BROWSE => self.choose_game_folder(),
+            ID_CATALOG_BROWSE => self.choose_catalog(),
+            ID_EXTRACT => {
+                if let Some(path) =
+                    self.ask_save_path("Save the extracted catalog", "promiliaen-extract.csv")
+                {
+                    self.start_task(TaskKind::Extract, Some(path));
+                }
+            }
+            ID_UPDATE => {
+                if let Some(path) =
+                    self.ask_save_path("Save the updated catalog", "promiliaen-updated.csv")
+                {
+                    self.start_task(TaskKind::Update, Some(path));
+                }
+            }
+            ID_INSTALL => self.start_task(TaskKind::Apply, None),
+            ID_RESTORE => self.start_task(TaskKind::Restore, None),
+            _ => {}
+        }
+    }
     fn persist(&mut self) -> Option<String> {
         if !self.persist_settings {
             return None;
@@ -554,14 +853,6 @@ impl App {
         settings::save(path, &self.settings)
             .err()
             .map(|error| format!("Your selection works, but it could not be remembered: {error}"))
-    }
-
-    fn on_command(&mut self, id: i32) {
-        match id {
-            ID_GAME_BROWSE => self.choose_game_folder(),
-            ID_CATALOG_BROWSE => self.choose_catalog(),
-            _ => {}
-        }
     }
 
     fn on_dpi_changed(&mut self, wparam: WPARAM) {
@@ -589,6 +880,12 @@ impl App {
             (self.controls.catalog_path, layout.catalog_path),
             (self.controls.catalog_browse, layout.catalog_browse),
             (self.controls.catalog_note, layout.catalog_note),
+            (self.controls.extract, layout.extract),
+            (self.controls.update, layout.update),
+            (self.controls.install_heading, layout.install_heading),
+            (self.controls.install_note, layout.install_note),
+            (self.controls.install, layout.install),
+            (self.controls.restore, layout.restore),
             (self.controls.status, layout.status),
         ];
         for (control, rect) in pairs {
@@ -680,11 +977,6 @@ impl App {
                     client_height
                 ));
             }
-        }
-        if tab_order != TAB_ORDER {
-            return Err(format!(
-                "tab order is {tab_order:?}, expected {TAB_ORDER:?}"
-            ));
         }
         let icon_for_small =
             unsafe { SendMessageW(self.window, WM_GETICON, ICON_SMALL as WPARAM, 0) };
@@ -933,6 +1225,13 @@ unsafe extern "system" fn window_proc(
                         suggested.bottom - suggested.top,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
+                }
+                0
+            }
+            WM_APP_TASK_DONE => {
+                let app = app_pointer(window);
+                if !app.is_null() {
+                    (*app).finish_task();
                 }
                 0
             }
@@ -1186,6 +1485,129 @@ fn pick_catalog(owner: HWND, initial: Option<&Path>) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&trim_nul(&buffer))))
 }
 
+fn run_task(
+    kind: TaskKind,
+    game: &GameFolder,
+    catalog: Option<&Path>,
+    output: Option<&Path>,
+) -> Result<String, String> {
+    let store = Store::from_environment(&ProcessEnvironment).map_err(|error| error.to_string())?;
+    let installation = store.installation(&game.root);
+    match kind {
+        TaskKind::Extract => {
+            let output = output.ok_or_else(|| "no output file was chosen".to_owned())?;
+            let report = installation
+                .extract_catalog(output)
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Wrote {} - {}.",
+                report.path.display(),
+                report.stats
+            ))
+        }
+        TaskKind::Update => {
+            let previous = catalog.ok_or_else(|| "no previous catalog was chosen".to_owned())?;
+            let output = output.ok_or_else(|| "no output file was chosen".to_owned())?;
+            let report = installation
+                .update_catalog(previous, output)
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Wrote {} - {}.",
+                report.path.display(),
+                report.stats
+            ))
+        }
+        TaskKind::Apply => {
+            let catalog = catalog.ok_or_else(|| "no translation CSV was chosen".to_owned())?;
+            let key = optional_key(&game.root)?;
+            let report = installation
+                .apply_catalog(catalog, key.as_ref())
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Installed {} file(s). {}. Originals are backed up in {}.",
+                report.installed.files,
+                report.stats,
+                report.backup.display()
+            ))
+        }
+        TaskKind::Restore => {
+            let report = installation.restore().map_err(|error| error.to_string())?;
+            Ok(format!("Restored {} original file(s).", report.files))
+        }
+    }
+}
+
+fn optional_key(game_root: &Path) -> Result<Option<unitycn::UnityKey>, String> {
+    match unitycn::resolve_key(game_root, &ProcessEnvironment) {
+        Ok(key) => Ok(Some(key)),
+        Err(KeyError::MissingFile { .. }) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn pick_save_path(
+    owner: HWND,
+    title: &str,
+    default_name: &str,
+    initial: Option<&Path>,
+) -> Option<PathBuf> {
+    // Automated tests choose their output folder without driving the shell
+    // dialog, which has no scriptable file-name field on current Windows.
+    if let Ok(directory) = std::env::var("PROMILIAEN_GUI_SAVE_DIR") {
+        let directory = directory.trim();
+        if !directory.is_empty() {
+            return Some(PathBuf::from(directory).join(default_name));
+        }
+    }
+    let filter = wide_filter([
+        ("Translation catalog (*.csv)", "*.csv"),
+        ("All files (*.*)", "*.*"),
+    ]);
+    let title = wide(title);
+    let extension = wide("csv");
+    let mut buffer = vec![0u16; 32768];
+    let name = wide(default_name);
+    let name_length = (name.len() - 1).min(buffer.len() - 1);
+    buffer[..name_length].copy_from_slice(&name[..name_length]);
+    let initial_dir = initial.map(wide_path).unwrap_or_default();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        hInstance: std::ptr::null_mut(),
+        lpstrFilter: filter.as_ptr(),
+        lpstrCustomFilter: std::ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        lpstrFileTitle: std::ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: if initial_dir.is_empty() {
+            std::ptr::null()
+        } else {
+            initial_dir.as_ptr()
+        },
+        lpstrTitle: title.as_ptr(),
+        // The classic dialog keeps its file-name field scriptable, which the
+        // smoke workflow uses to write a catalog without touching a live game.
+        Flags: OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: extension.as_ptr(),
+        lCustData: 0,
+        lpfnHook: None,
+        lpTemplateName: std::ptr::null(),
+        pvReserved: std::ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+    unsafe {
+        if GetSaveFileNameW(&mut dialog) == 0 {
+            return None;
+        }
+    }
+    Some(PathBuf::from(OsString::from_wide(&trim_nul(&buffer))))
+}
 fn wide_filter(entries: [(&str, &str); 2]) -> Vec<u16> {
     let mut output = Vec::new();
     for (name, pattern) in entries {

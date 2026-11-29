@@ -17,8 +17,8 @@ use tempfile::TempDir;
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, EnumWindows, GW_CHILD, GW_HWNDNEXT, GetClassLongPtrW, GetClassNameW, GetDlgItem,
-    GetWindow, GetWindowThreadProcessId, ICON_BIG, IsWindow, PostMessageW, SendMessageW, WM_CLOSE,
-    WM_COMMAND, WM_GETICON, WM_GETTEXT, WS_TABSTOP,
+    GetNextDlgTabItem, GetWindow, GetWindowThreadProcessId, ICON_BIG, IsWindow, PostMessageW,
+    SendMessageW, WM_CLOSE, WM_COMMAND, WM_GETICON, WM_GETTEXT, WS_TABSTOP,
 };
 
 use promiliaen::catalog::{self, Row, RowKind};
@@ -63,7 +63,12 @@ fn the_layout_fits_at_100_and_150_percent() {
             .iter()
             .filter(|control| control.class == "Button" && control.tabstop)
             .count();
-        assert_eq!(buttons, 2, "both browse buttons are keyboard reachable");
+        assert_eq!(buttons, 6, "every action has a tab stop");
+        assert_eq!(
+            report.tab_order,
+            vec![GAME_ID, 102, CATALOG_ID, 112],
+            "with no selections, the browse controls are the tab stops"
+        );
         checked.push(scale);
     }
     assert_eq!(checked, vec![1.0, 1.5]);
@@ -114,7 +119,12 @@ fn the_binary_opens_a_versioned_window_and_restores_both_paths() {
         find_window(window, CATALOG_ID).map(window_text),
         Some(catalog_path.display().to_string())
     );
-    assert_eq!(tab_stop_children(window), 4);
+    assert_eq!(tab_stop_children(window), 8, "every control has a tab stop");
+    assert_eq!(
+        tab_order(window),
+        vec![GAME_ID, 102, CATALOG_ID, 112, 121, 122, 132],
+        "the enabled actions follow the browse controls"
+    );
 
     close_and_wait(&mut session.child, window);
     let reloaded = settings::load(&settings_path);
@@ -416,6 +426,19 @@ fn find_window(parent: HWND, id: i32) -> Option<HWND> {
     None
 }
 
+fn tab_order(parent: HWND) -> Vec<i32> {
+    let mut order = Vec::new();
+    let mut current = unsafe { GetNextDlgTabItem(parent, std::ptr::null_mut(), 0) };
+    while !current.is_null() && order.len() < 32 {
+        let id = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(current) };
+        if order.contains(&id) {
+            break;
+        }
+        order.push(id);
+        current = unsafe { GetNextDlgTabItem(parent, current, 0) };
+    }
+    order
+}
 fn tab_stop_children(parent: HWND) -> usize {
     let mut count = 0;
     let mut child = unsafe { GetWindow(parent, GW_CHILD) };

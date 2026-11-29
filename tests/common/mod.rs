@@ -7,6 +7,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(windows)]
+pub mod gui;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
