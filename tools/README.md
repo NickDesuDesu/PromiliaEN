@@ -4,8 +4,8 @@ Use the read-only snapshot in `reference/` to collect comparison data. The new R
 
 ## Reference worker commands (used for golden captures)
 
-Requires Node.js 24+ on PATH (`node:zlib.crc32`; the old app was tested on
-Node 26). The game directory resolves from `PROMILIAEN_GAME_DIR`, else
+Requires Node.js 24+ on PATH (`node:zlib.crc32`; this machine was tested with
+Node v26.13.1). The game directory resolves from `PROMILIAEN_GAME_DIR`, else
 `config/game.local.json` (`game_dir`) — on this machine
 `\\vmware-host\Shared Folders\YostarGames\AZUPRO_JP`.
 
@@ -23,11 +23,43 @@ Node 26). The game directory resolves from `PROMILIAEN_GAME_DIR`, else
   overwrite an existing output, and exits non-zero with a message on any
   validation failure — cover those output protections in the Rust CLI tests.
 
-## make_sample.py
+## Captured baseline (T-002, revision 3283940)
 
-Regenerates `data/strings.sample.csv` (BOM + CRLF, correct
-`source_sha256` values). Run it after changing the sample rows so the
-hashes stay truthful.
+Captures live in `data/golden/` and are git-ignored: they contain game text and
+a key fingerprint. The ordinary Rust suite never reads them.
+
+The live install currently has the old app's translation patch applied, so the
+baseline is extracted from the original bytes that the old app saved in
+`AzurPromiliaJP_Data/azur-promilia-gameplay.backup/`. Stage those originals
+under `tmp/baseline-game` (the exact file list and hashes are in
+`data/golden/README.md`), then:
+
+```powershell
+# Gameplay tables and startup text from the staged originals. Static UI is
+# deferred to T-013, so no UnityCN key is passed here.
+node reference/workers/extract_japanese.cjs tmp/baseline-game --output data/golden/japanese_local.csv
+
+# Locate the game's decoder and verify the built-in block test. The printed
+# key is redacted in the capture; only its SHA-256 fingerprint is kept.
+node reference/workers/extract_key.cjs "<game-dir>\AzurPromiliaJP_Data\il2cpp_data\Metadata\global-metadata.dat" --selftest
+```
+
+The captured run reported package revision `3283940`: 176,513 table rows, 0
+shared strings (503 shared tables with unsupported layouts skipped), 113
+startup rows, and 0 static UI rows. The combined CSV is 38,209,765 bytes with
+SHA-256
+`caff136a543c1e0f4ded53b6afc818fbe5efa79193a8bbf250467beb3235f4cb`;
+re-running the extraction reproduced that hash. `data/golden/key_selftest.txt`
+records the redacted self-test (exit 0, `[+] selftest PASS`) and the printed
+key's SHA-256, which T-011's optional local test compares against. The key is
+never written to disk.
+
+## Sample catalog
+
+`data/strings.sample.csv` is maintained by hand. `tests/sample_catalog.rs`
+checks its BOM, CRLF bytes, exact header, key grammar, and SHA-256 values.
+Update a hash whenever you edit a source cell. The starter kit's Python
+`tools/make_sample.py` is retired.
 
 ## Batch translation (planned in T-016)
 
