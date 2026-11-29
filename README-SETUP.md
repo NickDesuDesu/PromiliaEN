@@ -55,8 +55,9 @@ The kit ships `config/game.local.json` with the game root already set:
 ```
 
 That folder contains `AzurPromiliaJP_Data/`, and agents resolve it
-automatically — nothing to type. If you ever move the game, edit that file
-or set `PROMILIAEN_GAME_DIR` in the environment (the env var wins).
+automatically — nothing to type. If you ever move the game, edit that file,
+set `PROMILIAEN_GAME_DIR` in the environment, or pass `--game-dir "<folder>"`
+to one command; the earlier source in that list wins.
 
 Read game files for testing. Live writes require a passing full suite and the backup-first apply pipeline. T-011 covers local key resolution and the optional `PROMILIAEN_UNITY_KEY` override.
 
@@ -98,13 +99,14 @@ Review completed work with `git log -p`. After T-001, run `powershell -File scri
 
 Run the built binary with `cargo run --locked -- <command>`:
 
+- `--game-dir "<folder>"` (before or after the command) uses that installation for this run, for example `promiliaen --game-dir "D:\Games\Azur Promilia JP" doctor`. It wins over the environment and the config file, and an invalid explicit path is an error instead of falling back.
 - `doctor` shows the resolved game folder, where that setting came from, and checks that `AzurPromiliaJP_Data` exists.
 - `extract <output.csv>` writes the combined Japanese catalog for the configured installation, including static UI rows when the UnityCN key can be resolved. Choose a new file outside the game folder; the command refuses to overwrite an existing catalog or write inside the installation.
 - `update <previous.csv> <output.csv>` extracts the current text, carries verified translations from the previous catalog, and writes the result with carried/remapped/changed/missing counts. It uses the same output protections as `extract`.
 - `apply <catalog.csv>` builds patched files under `build/`, backs up every destination under `tmp/backup/`, and installs the result. Leave translations blank to keep the Japanese text. Close the game first.
 - `restore` verifies the backup and every destination, restores the originals byte-for-byte, and removes the backup directory. It refuses and changes nothing if any file was altered by another tool.
 
-The game folder resolves from `PROMILIAEN_GAME_DIR`, else `config/game.local.json`. The patcher derives the UnityCN bundle key from the installed game when an operation needs it; set `PROMILIAEN_UNITY_KEY` to the 16-byte key to override derivation.
+The game folder resolves from `--game-dir`, else `PROMILIAEN_GAME_DIR`, else `config/game.local.json`. The patcher derives the UnityCN bundle key from the installed game when an operation needs it; set `PROMILIAEN_UNITY_KEY` to the 16-byte key to override derivation.
 
 ## Reviewing changes
 

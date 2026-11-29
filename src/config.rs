@@ -1,12 +1,12 @@
 //! Resolve the game installation folder.
 //!
 //! The folder the patcher needs is the one that contains
-//! `AzurPromiliaJP_Data/`. It comes from `PROMILIAEN_GAME_DIR` first and from
-//! `game_dir` in the local config file second. When neither supplies a value
-//! the result is an error that names both ways to configure it; guessing is
-//! worse than stopping.
+//! `AzurPromiliaJP_Data/`. A per-invocation `--game-dir` value comes first,
+//! then `PROMILIAEN_GAME_DIR`, then `game_dir` in the local config file. When
+//! none supplies a value the result is an error that names the ways to
+//! configure it; guessing is worse than stopping.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,8 @@ use std::{error, fmt};
 
 /// Environment variable that overrides the configured game folder.
 pub const GAME_DIR_ENV: &str = "PROMILIAEN_GAME_DIR";
+/// Command-line option that selects a game folder for one invocation.
+pub const GAME_DIR_FLAG: &str = "--game-dir";
 /// Config file, relative to the working directory, that may set `game_dir`.
 pub const CONFIG_PATH: &str = "config/game.local.json";
 /// Folder inside an installation that holds the game's Unity data.
@@ -41,6 +43,8 @@ impl Environment for ProcessEnvironment {
 /// Where the game folder setting came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GameDirSource {
+    /// Read from the `--game-dir` command-line option.
+    CommandLine,
     /// Read from [`GAME_DIR_ENV`].
     Environment,
     /// Read from `game_dir` in this config file.
@@ -74,6 +78,8 @@ impl GameDir {
 /// Why a game folder could not be resolved.
 #[derive(Debug)]
 pub enum ConfigError {
+    /// The `--game-dir` option was given without a folder path.
+    EmptyCommandLine,
     /// Neither the environment variable nor the config file supplied a folder.
     Missing { config_path: PathBuf },
     /// The config file exists but could not be read.
@@ -91,6 +97,12 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EmptyCommandLine => write!(
+                formatter,
+                "{GAME_DIR_FLAG} needs a folder path, for example {GAME_DIR_FLAG} \
+                 \"D:\\Games\\Azur Promilia JP\". Leave it out to use {GAME_DIR_ENV} or {}.",
+                CONFIG_PATH
+            ),
             Self::Missing { config_path } => write!(
                 formatter,
                 "no game folder is configured. Set {GAME_DIR_ENV} to the folder that contains \
@@ -140,6 +152,29 @@ pub fn resolve_game_dir(
     config_path: &Path,
     environment: &impl Environment,
 ) -> Result<GameDir, ConfigError> {
+    resolve_game_dir_with(None, config_path, environment)
+}
+
+/// Resolve the game folder with an optional command-line override.
+///
+/// An explicit `--game-dir` value wins over both fallbacks and is never
+/// silently replaced: a blank value is an error rather than a fallback, so a
+/// mistyped invocation cannot patch a different installation than the one the
+/// user named.
+pub fn resolve_game_dir_with(
+    command_line: Option<&OsStr>,
+    config_path: &Path,
+    environment: &impl Environment,
+) -> Result<GameDir, ConfigError> {
+    if let Some(value) = command_line {
+        let Some(root) = trimmed_path(&value.to_os_string()) else {
+            return Err(ConfigError::EmptyCommandLine);
+        };
+        return Ok(GameDir {
+            root,
+            source: GameDirSource::CommandLine,
+        });
+    }
     if let Some(value) = environment.var_os(GAME_DIR_ENV) {
         if let Some(root) = trimmed_path(&value) {
             return Ok(GameDir {
@@ -260,6 +295,62 @@ mod tests {
 
         assert_eq!(game.root(), overridden);
         assert_eq!(*game.source(), GameDirSource::Environment);
+    }
+
+    #[test]
+    fn command_line_wins_over_both_fallbacks() {
+        let temp = TempDir::new().expect("temp directory");
+        let configured = temp.path().join("Configured");
+        let environment_dir = temp.path().join("Environment");
+        let requested = temp.path().join("Requested Game");
+        let config_path = write_config(
+            temp.path(),
+            &format!(r#"{{"game_dir": {}}}"#, json_string(&configured)),
+        );
+
+        let environment = FakeEnvironment::with(GAME_DIR_ENV, environment_dir);
+        let game = resolve_game_dir_with(Some(requested.as_os_str()), &config_path, &environment)
+            .expect("resolve");
+
+        assert_eq!(game.root(), requested);
+        assert_eq!(*game.source(), GameDirSource::CommandLine);
+    }
+
+    #[test]
+    fn command_line_folder_does_not_need_the_fallbacks_to_be_valid() {
+        // The override decides the folder for this run, so a malformed config
+        // file left from an earlier setup must not fail the invocation.
+        let temp = TempDir::new().expect("temp directory");
+        let requested = temp.path().join("Requested");
+        let config_path = write_config(temp.path(), "{not json");
+
+        let game = resolve_game_dir_with(
+            Some(requested.as_os_str()),
+            &config_path,
+            &FakeEnvironment::default(),
+        )
+        .expect("resolve");
+
+        assert_eq!(game.root(), requested);
+    }
+
+    #[test]
+    fn a_blank_command_line_folder_is_not_a_fallback() {
+        let temp = TempDir::new().expect("temp directory");
+        let configured = temp.path().join("Configured");
+        let config_path = write_config(
+            temp.path(),
+            &format!(r#"{{"game_dir": {}}}"#, json_string(&configured)),
+        );
+        let environment = FakeEnvironment::with(GAME_DIR_ENV, temp.path().join("Environment"));
+
+        let error = resolve_game_dir_with(Some(OsStr::new("   ")), &config_path, &environment)
+            .expect_err("a blank override is an error");
+
+        assert!(matches!(error, ConfigError::EmptyCommandLine));
+        let message = error.to_string();
+        assert!(message.contains(GAME_DIR_FLAG), "{message}");
+        assert!(message.contains(GAME_DIR_ENV), "{message}");
     }
 
     #[test]
