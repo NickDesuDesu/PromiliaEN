@@ -1,0 +1,705 @@
+//! Shared operations for the command line and the desktop window.
+//!
+//! Both interfaces resolve a game folder themselves and then call these
+//! methods with an explicit installation root, so an apply started from the
+//! desktop is recoverable from a terminal and the two cannot disagree about
+//! which files to touch.
+//!
+//! Staging and backup state live in a per-user directory keyed by the
+//! installation path instead of the working directory. The default is
+//! `%LOCALAPPDATA%\PromiliaEN`; [`STATE_DIR_ENV`] overrides it for tests or
+//! unusual setups. A backup left at the old `tmp/backup` location is still
+//! found when its manifest records destinations inside the selected
+//! installation, and a lock file serializes write operations across
+//! processes.
+
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::{error, fmt};
+
+use sha2::{Digest, Sha256};
+
+use crate::apply::{self, ApplyError, ApplyStats, InstallReport};
+use crate::backup::{Backup, BackupError};
+use crate::carry::CarryStats;
+use crate::catalog::{self, CatalogError};
+use crate::config::{Environment, GAME_DATA_DIR};
+use crate::extract::ExtractionStats;
+use crate::game::{self, GameError};
+use crate::unitycn::UnityKey;
+
+/// Environment variable that moves the per-user state directory.
+pub const STATE_DIR_ENV: &str = "PROMILIAEN_STATE_DIR";
+/// Application folder inside the per-user data directory.
+pub const STATE_FOLDER: &str = "PromiliaEN";
+/// Backup location the command line used before state was scoped per install.
+pub const LEGACY_BACKUP_DIR: &str = "tmp/backup";
+
+const MANIFEST: &str = "manifest.json";
+const LOCK_FILE: &str = "install.lock";
+
+/// Per-user root for installation state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Store {
+    base: PathBuf,
+}
+
+impl Store {
+    /// Use `base` as the state root. Intended for tests and for callers that
+    /// already resolved a writable location.
+    pub fn with_base(base: impl Into<PathBuf>) -> Self {
+        Self { base: base.into() }
+    }
+
+    /// Resolve the state root from [`STATE_DIR_ENV`], then the per-user data
+    /// folder, so a folder opened from Explorer and one opened from a
+    /// terminal share state.
+    pub fn from_environment(environment: &impl Environment) -> Result<Self, OpsError> {
+        if let Some(value) = environment.var_os(STATE_DIR_ENV) {
+            if let Some(base) = trimmed(&value) {
+                return Ok(Self { base });
+            }
+        }
+        if let Some(local) = environment.var_os("LOCALAPPDATA") {
+            if let Some(local) = trimmed(&local) {
+                return Ok(Self {
+                    base: local.join(STATE_FOLDER),
+                });
+            }
+        }
+        if let Some(home) = environment.var_os("HOME") {
+            if let Some(home) = trimmed(&home) {
+                return Ok(Self {
+                    base: home.join(".local/share/promiliaen"),
+                });
+            }
+        }
+        Err(OpsError::MissingStateRoot)
+    }
+
+    /// The directory that holds every installation's state.
+    pub fn base(&self) -> &Path {
+        &self.base
+    }
+
+    /// Scope state to `root`, a folder that contains [`GAME_DATA_DIR`].
+    pub fn installation(&self, root: &Path) -> Installation {
+        let root = canonical_or_absolute(root);
+        let state = self
+            .base
+            .join("installations")
+            .join(installation_key(&root));
+        Installation {
+            backup: state.join("backup"),
+            build: state.join("build"),
+            state,
+            root,
+        }
+    }
+}
+
+/// One installation and the state that belongs to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installation {
+    root: PathBuf,
+    state: PathBuf,
+    backup: PathBuf,
+    build: PathBuf,
+}
+
+/// A backup that can be restored, and whether it lives at the old location.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupLocation {
+    directory: PathBuf,
+    legacy: bool,
+}
+
+impl BackupLocation {
+    /// Directory holding the manifest and `.original` copies.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Whether this is a `tmp/backup` capture from the old command line.
+    pub fn is_legacy(&self) -> bool {
+        self.legacy
+    }
+}
+
+/// Counts and path for an extraction.
+#[derive(Debug)]
+pub struct ExtractReport {
+    /// Extraction counts.
+    pub stats: ExtractionStats,
+    /// Catalog that was written.
+    pub path: PathBuf,
+}
+
+/// Counts and path for an update.
+#[derive(Debug)]
+pub struct UpdateReport {
+    /// Carryover counts.
+    pub stats: CarryStats,
+    /// Catalog that was written.
+    pub path: PathBuf,
+}
+
+/// Result of building and installing a catalog.
+#[derive(Debug)]
+pub struct ApplyReport {
+    /// Translation counts.
+    pub stats: ApplyStats,
+    /// Files written.
+    pub installed: InstallReport,
+    /// Backup directory holding the originals.
+    pub backup: PathBuf,
+    /// Staging directory used for the build.
+    pub build: PathBuf,
+}
+
+/// Result of restoring an installation.
+#[derive(Debug)]
+pub struct RestoreReport {
+    /// Files returned to their original bytes.
+    pub files: usize,
+    /// Location the originals were read from.
+    pub source: BackupLocation,
+}
+
+/// Serializes operations on one installation until it is dropped.
+#[derive(Debug)]
+pub struct OperationLock {
+    file: File,
+}
+
+impl Drop for OperationLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+impl Installation {
+    /// The game folder this state belongs to.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Per-installation state directory (lock, backup, and build).
+    pub fn state_dir(&self) -> &Path {
+        &self.state
+    }
+
+    /// Where originals are backed up.
+    pub fn backup_dir(&self) -> &Path {
+        &self.backup
+    }
+
+    /// Where patched files are staged before installation.
+    pub fn build_dir(&self) -> &Path {
+        &self.build
+    }
+
+    /// Fail unless the folder looks like an Azur Promilia JP installation.
+    pub fn verify(&self) -> Result<(), OpsError> {
+        if !self.root.is_dir() {
+            return Err(OpsError::InvalidInstall {
+                root: self.root.clone(),
+                detail: "the folder does not exist".to_owned(),
+            });
+        }
+        let data = self.root.join(GAME_DATA_DIR);
+        if !data.is_dir() {
+            return Err(OpsError::InvalidInstall {
+                root: self.root.clone(),
+                detail: format!("{} was not found", data.display()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Take the exclusive lock used by apply and restore.
+    pub fn lock_exclusive(&self) -> Result<OperationLock, OpsError> {
+        self.acquire(true)
+    }
+
+    /// Take a shared lock used by read-only operations.
+    pub fn lock_shared(&self) -> Result<OperationLock, OpsError> {
+        self.acquire(false)
+    }
+
+    fn acquire(&self, exclusive: bool) -> Result<OperationLock, OpsError> {
+        fs::create_dir_all(&self.state).map_err(|source| OpsError::Io {
+            path: self.state.clone(),
+            source,
+        })?;
+        let path = self.state.join(LOCK_FILE);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|source| OpsError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        let result = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        result.map_err(|error| OpsError::Busy {
+            path: path.clone(),
+            detail: error.to_string(),
+        })?;
+        Ok(OperationLock { file })
+    }
+
+    /// Find the backup that belongs to this installation, preferring the
+    /// per-install location and falling back to a legacy `tmp/backup`
+    /// manifest whose destinations are inside this installation.
+    pub fn backup_location(&self) -> Result<Option<BackupLocation>, OpsError> {
+        if self.backup.join(MANIFEST).is_file() {
+            let backup = Backup::open(&self.backup).map_err(OpsError::Backup)?;
+            if !belongs_to(&backup, &self.root) {
+                return Err(OpsError::ForeignBackup {
+                    path: self.backup.join(MANIFEST),
+                    install: self.root.clone(),
+                });
+            }
+            return Ok(Some(BackupLocation {
+                directory: self.backup.clone(),
+                legacy: false,
+            }));
+        }
+        for candidate in self.legacy_candidates() {
+            if !candidate.join(MANIFEST).is_file() {
+                continue;
+            }
+            let backup = Backup::open(&candidate).map_err(OpsError::Backup)?;
+            if belongs_to(&backup, &self.root) {
+                return Ok(Some(BackupLocation {
+                    directory: candidate,
+                    legacy: true,
+                }));
+            }
+            // Another installation owns this one; leave it for that install.
+        }
+        Ok(None)
+    }
+
+    fn legacy_candidates(&self) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        candidates.push(canonical_or_absolute(&cwd.join(LEGACY_BACKUP_DIR)));
+        if let Ok(executable) = std::env::current_exe() {
+            if let Some(directory) = executable.parent() {
+                let beside = canonical_or_absolute(&directory.join(LEGACY_BACKUP_DIR));
+                if !candidates.contains(&beside) {
+                    candidates.push(beside);
+                }
+            }
+        }
+        candidates
+    }
+
+    /// Extract the current Japanese catalog to `output`.
+    pub fn extract_catalog(&self, output: &Path) -> Result<ExtractReport, OpsError> {
+        let _lock = self.lock_shared()?;
+        self.verify()?;
+        self.check_output(output)?;
+        let extraction = game::extract_installation(&self.root).map_err(OpsError::Game)?;
+        let bytes = catalog::render(&extraction.rows);
+        write_new_file(output, &bytes)?;
+        Ok(ExtractReport {
+            stats: extraction.stats,
+            path: output.to_path_buf(),
+        })
+    }
+
+    /// Extract the current catalog and carry translations from `previous`.
+    pub fn update_catalog(&self, previous: &Path, output: &Path) -> Result<UpdateReport, OpsError> {
+        let _lock = self.lock_shared()?;
+        self.verify()?;
+        self.check_output(output)?;
+        let previous_bytes = fs::read(previous).map_err(|source| OpsError::Io {
+            path: previous.to_path_buf(),
+            source,
+        })?;
+        let previous =
+            catalog::read_combined(&previous_bytes).map_err(|error| OpsError::Catalog {
+                path: previous.to_path_buf(),
+                error,
+            })?;
+        let extraction = game::extract_installation(&self.root).map_err(OpsError::Game)?;
+        let (rows, stats) = crate::carry::carry(&extraction.rows, &previous.rows);
+        let bytes = catalog::render(&rows);
+        write_new_file(output, &bytes)?;
+        Ok(UpdateReport {
+            stats,
+            path: output.to_path_buf(),
+        })
+    }
+
+    /// Build `catalog_path` and install it after backing up every original.
+    pub fn apply_catalog(
+        &self,
+        catalog_path: &Path,
+        key: Option<&UnityKey>,
+    ) -> Result<ApplyReport, OpsError> {
+        let _lock = self.lock_exclusive()?;
+        self.verify()?;
+        if let Some(existing) = self.backup_location()? {
+            return Err(OpsError::BackupExists {
+                path: existing.directory.join(MANIFEST),
+            });
+        }
+        let bytes = fs::read(catalog_path).map_err(|source| OpsError::Io {
+            path: catalog_path.to_path_buf(),
+            source,
+        })?;
+        let parsed = catalog::read_combined(&bytes).map_err(|error| OpsError::Catalog {
+            path: catalog_path.to_path_buf(),
+            error,
+        })?;
+        if self.build.exists() {
+            fs::remove_dir_all(&self.build).map_err(|source| OpsError::Io {
+                path: self.build.clone(),
+                source,
+            })?;
+        }
+        let build =
+            apply::build(&self.root, &parsed.rows, key, &self.build).map_err(OpsError::Apply)?;
+        let installed =
+            apply::install(&self.root, &build, &self.backup, None).map_err(OpsError::Apply)?;
+        Ok(ApplyReport {
+            stats: build.stats,
+            installed,
+            backup: self.backup.clone(),
+            build: self.build.clone(),
+        })
+    }
+
+    /// Restore the originals recorded for this installation.
+    pub fn restore(&self) -> Result<RestoreReport, OpsError> {
+        let _lock = self.lock_exclusive()?;
+        self.verify()?;
+        let Some(location) = self.backup_location()? else {
+            return Err(OpsError::NoBackup {
+                install: self.root.clone(),
+                searched: self.searched_backups(),
+            });
+        };
+        let backup = Backup::open(location.directory()).map_err(OpsError::Backup)?;
+        let files = backup.files().len();
+        apply::restore(location.directory()).map_err(OpsError::Apply)?;
+        fs::remove_dir_all(location.directory()).map_err(|source| OpsError::Io {
+            path: location.directory().to_path_buf(),
+            source,
+        })?;
+        Ok(RestoreReport {
+            files,
+            source: location,
+        })
+    }
+
+    fn searched_backups(&self) -> Vec<PathBuf> {
+        let mut searched = vec![self.backup.clone()];
+        searched.extend(self.legacy_candidates());
+        searched
+    }
+
+    /// Refuse outputs that already exist or sit inside the installation.
+    fn check_output(&self, output: &Path) -> Result<(), OpsError> {
+        let parent = output
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = fs::canonicalize(parent).map_err(|source| OpsError::OutputFolder {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        let root = fs::canonicalize(&self.root).map_err(|source| OpsError::OutputFolder {
+            path: self.root.clone(),
+            source,
+        })?;
+        if parent.starts_with(&root) {
+            return Err(OpsError::OutputInsideInstall {
+                path: output.to_path_buf(),
+            });
+        }
+        if output.exists() {
+            return Err(OpsError::OutputExists {
+                path: output.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn write_new_file(output: &Path, bytes: &[u8]) -> Result<(), OpsError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|source| OpsError::Io {
+            path: output.to_path_buf(),
+            source,
+        })?;
+    if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(output);
+        return Err(OpsError::Io {
+            path: output.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// Whether every recorded destination sits inside `root`'s data folder.
+fn belongs_to(backup: &Backup, root: &Path) -> bool {
+    let data = root.join(GAME_DATA_DIR);
+    !backup.files().is_empty()
+        && backup
+            .files()
+            .iter()
+            .all(|file| path_is_under(Path::new(&file.path), &data))
+}
+
+fn path_is_under(path: &Path, root: &Path) -> bool {
+    let path = normalized(path);
+    let root = normalized(root);
+    path == root || path.starts_with(&format!("{root}/"))
+}
+
+fn normalized(path: &Path) -> String {
+    let mut text = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    // `canonicalize` returns a `\\?\` verbatim path on Windows while a backup
+    // manifest records the path the caller supplied; compare the plain form.
+    if let Some(rest) = text.strip_prefix("//?/unc/") {
+        text = format!("//{rest}");
+    } else if let Some(rest) = text.strip_prefix("//?/") {
+        text = rest.to_owned();
+    }
+    while text.ends_with('/') {
+        text.pop();
+    }
+    text
+}
+
+fn canonical_or_absolute(path: &Path) -> PathBuf {
+    fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Stable directory name for an installation path.
+fn installation_key(root: &Path) -> String {
+    let normalized = normalized(root);
+    let digest = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+    let slug = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let slug = slug
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect::<String>();
+    let slug = slug.trim_matches('_');
+    let slug = if slug.is_empty() { "game" } else { slug };
+    format!("{slug}-{}", &digest[..16])
+}
+
+fn trimmed(value: &OsString) -> Option<PathBuf> {
+    match value.to_str() {
+        Some(text) => {
+            let text = text.trim();
+            (!text.is_empty()).then(|| PathBuf::from(text))
+        }
+        None => Some(PathBuf::from(value)),
+    }
+}
+
+/// An operation that could not be completed.
+#[derive(Debug)]
+pub enum OpsError {
+    /// A file could not be read or written.
+    Io { path: PathBuf, source: io::Error },
+    /// No per-user data folder could be found and no override was set.
+    MissingStateRoot,
+    /// The selected folder is not an Azur Promilia JP installation.
+    InvalidInstall { root: PathBuf, detail: String },
+    /// Another operation holds the installation lock.
+    Busy { path: PathBuf, detail: String },
+    /// The saved backup belongs to a different installation.
+    ForeignBackup { path: PathBuf, install: PathBuf },
+    /// A backup already exists and must be restored before another apply.
+    BackupExists { path: PathBuf },
+    /// No backup was found for this installation.
+    NoBackup {
+        install: PathBuf,
+        searched: Vec<PathBuf>,
+    },
+    /// The output's parent folder is missing or unreadable.
+    OutputFolder { path: PathBuf, source: io::Error },
+    /// The output would be written inside the installation.
+    OutputInsideInstall { path: PathBuf },
+    /// The output already exists.
+    OutputExists { path: PathBuf },
+    /// The previous catalog is invalid.
+    Catalog { path: PathBuf, error: CatalogError },
+    /// Reading the installation failed.
+    Game(GameError),
+    /// Building or installing the patch failed.
+    Apply(ApplyError),
+    /// The backup or restore failed.
+    Backup(BackupError),
+}
+
+impl fmt::Display for OpsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(formatter, "could not use {}: {source}", path.display())
+            }
+            Self::MissingStateRoot => write!(
+                formatter,
+                "no per-user data folder was found for backups. Set {STATE_DIR_ENV} to a \
+                 writable folder."
+            ),
+            Self::InvalidInstall { root, detail } => write!(
+                formatter,
+                "{} is not an Azur Promilia JP installation: {detail}. Choose the folder that \
+                 contains AzurPromiliaJP.exe and {GAME_DATA_DIR}.",
+                root.display()
+            ),
+            Self::Busy { path, detail } => write!(
+                formatter,
+                "another PromiliaEN operation is using this installation ({detail}). Wait for it \
+                 to finish; if no other window is open, delete {} and try again.",
+                path.display()
+            ),
+            Self::ForeignBackup { path, install } => write!(
+                formatter,
+                "the backup in {} belongs to a different installation, not {}. Move it back or \
+                 remove it.",
+                path.display(),
+                install.display()
+            ),
+            Self::BackupExists { path } => write!(
+                formatter,
+                "a backup already exists in {}. Run restore before applying another patch.",
+                path.parent().unwrap_or(Path::new("")).display()
+            ),
+            Self::NoBackup { install, searched } => {
+                write!(formatter, "no backup was found for {}", install.display())?;
+                if !searched.is_empty() {
+                    write!(formatter, ". Searched:")?;
+                    for path in searched {
+                        write!(formatter, "\n  {}", path.display())?;
+                    }
+                }
+                Ok(())
+            }
+            Self::OutputFolder { path, source } => {
+                write!(
+                    formatter,
+                    "the output folder {} is not available: {source}",
+                    path.display()
+                )
+            }
+            Self::OutputInsideInstall { path } => write!(
+                formatter,
+                "choose an output file outside the game installation: {} is inside it.",
+                path.display()
+            ),
+            Self::OutputExists { path } => write!(
+                formatter,
+                "{} already exists. Choose a new output file.",
+                path.display()
+            ),
+            Self::Catalog { path, error } => write!(formatter, "{}: {error}", path.display()),
+            Self::Game(error) => error.fmt(formatter),
+            Self::Apply(error) => error.fmt(formatter),
+            Self::Backup(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl error::Error for OpsError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } | Self::OutputFolder { source, .. } => Some(source),
+            Self::Catalog { error, .. } => Some(error),
+            Self::Game(error) => Some(error),
+            Self::Apply(error) => Some(error),
+            Self::Backup(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn state_is_keyed_by_installation_not_working_directory() {
+        let temp = TempDir::new().expect("temp directory");
+        let store = Store::with_base(temp.path().join("state"));
+        let first = store.installation(&temp.path().join("Game A"));
+        let again = store.installation(&temp.path().join("Game A"));
+        let second = store.installation(&temp.path().join("Game B"));
+
+        assert_eq!(first.state_dir(), again.state_dir());
+        assert_ne!(first.state_dir(), second.state_dir());
+        assert!(
+            first
+                .state_dir()
+                .starts_with(temp.path().join("state").join("installations"))
+        );
+    }
+
+    #[test]
+    fn legacy_manifest_must_name_destinations_inside_the_installation() {
+        let temp = TempDir::new().expect("temp directory");
+        let install = temp.path().join("Game");
+        let data = install.join(GAME_DATA_DIR);
+        fs::create_dir_all(&data).expect("create data folder");
+        let destination = data.join("resources.assets");
+        fs::write(&destination, b"original").expect("write destination");
+        let backup_dir = temp.path().join("legacy");
+        Backup::create(&backup_dir, &[destination]).expect("backup");
+        let backup = Backup::open(&backup_dir).expect("open");
+
+        assert!(belongs_to(&backup, &install));
+        assert!(!belongs_to(&backup, &temp.path().join("Other Game")));
+    }
+
+    #[test]
+    fn a_relative_or_absolute_path_spelling_matches_the_same_install() {
+        let temp = TempDir::new().expect("temp directory");
+        let install = temp.path().join("Game");
+        fs::create_dir_all(install.join(GAME_DATA_DIR)).expect("create data folder");
+        let destination = install.join(GAME_DATA_DIR).join("resources.assets");
+        let backup_dir = temp.path().join("legacy");
+        fs::write(&destination, b"original").expect("write destination");
+        Backup::create(&backup_dir, &[destination]).expect("backup");
+        let backup = Backup::open(&backup_dir).expect("open");
+
+        assert!(belongs_to(&backup, &install));
+        assert!(belongs_to(&backup, &canonical_or_absolute(&install)));
+    }
+}

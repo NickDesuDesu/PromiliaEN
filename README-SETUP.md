@@ -103,8 +103,10 @@ Run the built binary with `cargo run --locked -- <command>`:
 - `doctor` shows the resolved game folder, where that setting came from, and checks that `AzurPromiliaJP_Data` exists.
 - `extract <output.csv>` writes the combined Japanese catalog for the configured installation, including static UI rows when the UnityCN key can be resolved. Choose a new file outside the game folder; the command refuses to overwrite an existing catalog or write inside the installation.
 - `update <previous.csv> <output.csv>` extracts the current text, carries verified translations from the previous catalog, and writes the result with carried/remapped/changed/missing counts. It uses the same output protections as `extract`.
-- `apply <catalog.csv>` builds patched files under `build/`, backs up every destination under `tmp/backup/`, and installs the result. Leave translations blank to keep the Japanese text. Close the game first.
-- `restore` verifies the backup and every destination, restores the originals byte-for-byte, and removes the backup directory. It refuses and changes nothing if any file was altered by another tool.
+- `apply <catalog.csv>` builds patched files in the installation's state folder, backs up every destination there, and installs the result. Leave translations blank to keep the Japanese text. Close the game first.
+- `restore` verifies the backup and every destination, restores the originals byte-for-byte, and removes the backup. It refuses and changes nothing if any file was altered by another tool.
+
+Backups and staging live under `%LOCALAPPDATA%\PromiliaEN\installations\<game folder>-<hash>\`, keyed by the selected installation, so an apply started from Explorer can be restored from a different terminal. Set `PROMILIAEN_STATE_DIR` to move that folder. A `tmp/backup` left by an older build is still restored, but only when its manifest records files inside the selected installation; another installation's backup is left alone.
 
 The game folder resolves from `--game-dir`, else `PROMILIAEN_GAME_DIR`, else `config/game.local.json`. The patcher derives the UnityCN bundle key from the installed game when an operation needs it; set `PROMILIAEN_UNITY_KEY` to the 16-byte key to override derivation.
 

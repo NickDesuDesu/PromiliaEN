@@ -33,7 +33,7 @@ On update, emit one row per current key. Carry a translation when the source is 
 
 - Resolve the game directory from a per-invocation `--game-dir <folder>` option, then `PROMILIAEN_GAME_DIR`, then `config/game.local.json` (`game_dir`). If none is configured, explain how to set it. The kit includes this machine's path in the local config.
 - Reading the install is allowed. Use synthetic fixtures for routine tests. Optional integration tests should report a visible skip when the game or local comparison data is absent.
-- Write staging outputs under `tmp/` or `build/` and local captures under `data/golden/`. Exercise write and restore tests on staging copies. Live writes require a passing full suite and the backup-first apply pipeline from T-014/T-015.
+- Write staging outputs and backups under the per-user state folder (`%LOCALAPPDATA%\PromiliaEN`, overridden by `PROMILIAEN_STATE_DIR`), keyed by the selected installation, and local captures under `data/golden/`. Exercise write and restore tests on staging copies. Live writes require a passing full suite and the backup-first apply pipeline from T-014/T-015.
 - Keep the reference, game assets, full exports, local captures, encryption keys, and API credentials out of Git. `PROMILIAEN_UNITY_KEY` is an optional local override.
 
 ## Development commands

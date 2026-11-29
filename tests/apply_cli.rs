@@ -15,6 +15,7 @@ fn run(cwd: &Path, game_root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_promiliaen"))
         .current_dir(cwd)
         .args(args)
+        .env("PROMILIAEN_STATE_DIR", cwd.join("state"))
         .env_remove("PROMILIAEN_GAME_DIR")
         .env_remove("PROMILIAEN_UNITY_KEY")
         .env("PROMILIAEN_GAME_DIR", game_root)

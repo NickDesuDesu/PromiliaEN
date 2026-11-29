@@ -13,6 +13,7 @@ fn run(cwd: &Path, game_dir: Option<&Path>, args: &[&str]) -> Output {
     command
         .current_dir(cwd)
         .args(args)
+        .env("PROMILIAEN_STATE_DIR", cwd.join("state"))
         .env_remove("PROMILIAEN_GAME_DIR");
     if let Some(game_dir) = game_dir {
         command.env("PROMILIAEN_GAME_DIR", game_dir);
@@ -25,6 +26,7 @@ fn run_with_flag(cwd: &Path, game_dir: &Path, args: &[&str]) -> Output {
     command
         .current_dir(cwd)
         .env_remove("PROMILIAEN_GAME_DIR")
+        .env("PROMILIAEN_STATE_DIR", cwd.join("state"))
         .args(["--game-dir", game_dir.to_str().expect("game path")])
         .args(args);
     command.output().expect("run the promiliaen binary")

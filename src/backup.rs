@@ -17,8 +17,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Default backup location relative to the working directory.
-pub const DEFAULT_BACKUP_DIR: &str = "tmp/backup";
 const MANIFEST: &str = "manifest.json";
 const MANIFEST_VERSION: u32 = 1;
 
