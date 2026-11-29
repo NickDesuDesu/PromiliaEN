@@ -6,8 +6,6 @@ Build each capability in Rust. The acceptance criteria describe observable behav
 
 ## To do
 
-- [ ] **T-003 — Read packages and manifests.** Locate and read bounded archive slices from manifest entries.
-      **Done when** synthetic archives return the expected slices and malformed offsets or truncated input return useful errors.
 - [ ] **T-004 — Decode wrapped package data.** Implement the supported package codec in Rust.
       **Done when** deterministic synthetic data decodes to the expected bytes and an optional local comparison covers a real archive.
 - [ ] **T-005 — Read pools and language tables.** Support VString pools, the LRGB1001 index, and per-language tables.
@@ -47,6 +45,9 @@ Build each capability in Rust. The acceptance criteria describe observable behav
 - [x] **T-002 — Capture a local baseline.** Captured `data/golden/japanese_local.csv` (package revision 3283940: 176,513 table rows, 0 shared strings, 113 startup rows), `japanese_local.log`, and a redacted `key_selftest.txt` under the git-ignored `data/golden/`. `tools/README.md` records the revision, options, staged inputs, and reproducible commands.
       **Decisions:** The live install still carries the old app's translation patch (every file in the backup plan matches its patched hash), and live writes are not allowed before T-014/T-015, so the baseline is extracted from the backup originals staged under `tmp/baseline-game`; the live install was not modified. Static UI was left out of the baseline (`--require-static-ui` and `PROMILIAEN_UNITY_KEY` are not used) so the capture does not depend on key material; T-013 adds it to the extraction comparison. The key helper's printed key is never stored: `key_selftest.txt` keeps only its SHA-256 fingerprint for T-011's optional local self-test. The starter kit's retired Python sample generator is no longer referenced.
       **Verified:** Re-running the documented extraction reproduced the CSV SHA-256 exactly. `check.ps1` passes with the captures present; the suite also passes in a clean clone without them.
+- [x] **T-003 — Read packages and manifests.** `src/package.rs` parses the 2.3.1 `OOY` manifest shared by `raw_*` and `default_package`, resolves a package's newest manifest and its pack folders, and reads a bundle's declared byte range while checking the pack size and bundle CRC-32.
+      **Decisions:** One reader handles both pipelines: the record layout (assets 24 bytes, bundles 56, packs 48, pack names as two base-38 numbers) is identical, so the pipeline string only labels the package. A new manifest in `.res/<package>/ManifestFiles` beats `StreamingAssets/.res/<package>` at the same revision, and packs are searched in the update `BundleFiles` first and then the installed build. Every bundle range is validated at parse time, and a slice read re-checks the file size and CRC before returning bytes so a changed installation fails before any text is touched. Package names are restricted to letters, digits, and underscores to keep path joins inside the data folder.
+      **Verified:** 28 synthetic tests cover a valid slice, multi-bundle packs, newest-manifest selection, base-layer fallback, out-of-range bundles, missing packs, truncated manifests and packs, checksum mismatches, unknown versions, and trailing bytes. The optional local test parses this machine's manifests (revision 3283940: `raw_base_package` 26 packs, `raw_streaming_package` 26,757, `default_package` 9,347 packs/402,779 bundles) and reports a skip when no game is configured.
 
 ## Blocked
 
