@@ -163,7 +163,13 @@ impl Bundle {
             } else {
                 raw_block.to_vec()
             };
-            let block_payload = expand(&expanded, block.size as usize, u32::from(block.flags))?;
+            let block_payload = expand(&expanded, block.size as usize, u32::from(block.flags))
+                .map_err(|error| match error {
+                    BundleError::BadLz4 { detail } => BundleError::BadLz4 {
+                        detail: format!("block {index}: {detail}"),
+                    },
+                    other => other,
+                })?;
             total = total
                 .checked_add(block_payload.len())
                 .ok_or(BundleError::LimitExceeded { size: usize::MAX })?;
@@ -495,7 +501,7 @@ fn lz4(bytes: &[u8], size: usize) -> Result<Vec<u8>, BundleError> {
         if reader.remaining() == 0 {
             break;
         }
-        let gap = usize::from(reader.u16_be()?);
+        let gap = usize::from(reader.u16_le()?);
         let mut count = usize::from(token & 15);
         if count == 15 {
             loop {
@@ -509,7 +515,9 @@ fn lz4(bytes: &[u8], size: usize) -> Result<Vec<u8>, BundleError> {
         let count = count + 4;
         if gap == 0 || gap > at || at + count > size {
             return Err(BundleError::BadLz4 {
-                detail: "match range is invalid".to_owned(),
+                detail: format!(
+                    "match range is invalid (gap {gap}, count {count}, at {at}, size {size})"
+                ),
             });
         }
         if gap >= count {
@@ -589,6 +597,11 @@ impl<'a> Reader<'a> {
     fn u16_be(&mut self) -> Result<u16, BundleError> {
         let bytes = self.take(2)?;
         Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u16_le(&mut self) -> Result<u16, BundleError> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
     }
 
     fn u32_be(&mut self) -> Result<u32, BundleError> {
@@ -928,7 +941,7 @@ mod tests {
     fn decodes_lz4_matches() {
         // One literal 'a', then a seven-byte match at distance one.
         let mut block = vec![0x13, b'a'];
-        block.extend_from_slice(&1_u16.to_be_bytes());
+        block.extend_from_slice(&1_u16.to_le_bytes());
         let decoded = lz4(&block, 8).expect("decode lz4");
         assert_eq!(decoded, b"aaaaaaaa");
     }

@@ -15,11 +15,14 @@ use sha2::{Digest, Sha256};
 
 use crate::catalog::Row;
 use crate::codec::{Codec, CodecError, WRAPPED_HEADER_SIZE};
+use crate::config::{GAME_DATA_DIR, ProcessEnvironment};
 use crate::extract::{self, ExtractError, ExtractionStats};
 use crate::package::{BundleEntry, Package, PackageError, PackageLayer};
 use crate::pool::{Pool, PoolError};
+use crate::static_ui::{self, StaticUiError};
 use crate::tables::{LanguageTables, TableError};
 use crate::unity::{self, UnityError};
+use crate::unitycn::{self, KeyError};
 
 const POOL_PACKAGE: &str = "raw_base_package";
 const TABLE_PACKAGE: &str = "raw_streaming_package";
@@ -33,10 +36,16 @@ pub struct Extraction {
     pub stats: ExtractionStats,
 }
 
-/// Extract the combined catalog from `data_dir` (`AzurPromiliaJP_Data`).
-pub fn extract_installation(data_dir: &Path) -> Result<Extraction, GameError> {
-    let startup_csv = read_startup_csv(data_dir)?;
-    let candidates = collect_candidates(data_dir)?;
+/// Extract the combined catalog from an installation.
+pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
+    let data_dir = game_root.join(GAME_DATA_DIR);
+    let key = match unitycn::resolve_key(game_root, &ProcessEnvironment) {
+        Ok(key) => Some(key),
+        Err(KeyError::MissingFile { .. }) => None,
+        Err(error) => return Err(GameError::Key(error)),
+    };
+    let startup_csv = read_startup_csv(&data_dir)?;
+    let candidates = collect_candidates(&data_dir)?;
     if candidates.is_empty() {
         return Err(GameError::NoWrappedArchives {
             data_dir: data_dir.to_path_buf(),
@@ -99,8 +108,15 @@ pub fn extract_installation(data_dir: &Path) -> Result<Extraction, GameError> {
             };
             let pool_reader = Pool::parse(&pool.payload).map_err(GameError::Pool)?;
             let table_reader = LanguageTables::parse(&table.payload).map_err(GameError::Table)?;
-            let (rows, stats) = extract::extract_rows(&table_reader, &pool_reader, &startup_csv)
-                .map_err(GameError::Extract)?;
+            let (mut rows, mut stats) =
+                extract::extract_rows(&table_reader, &pool_reader, &startup_csv)
+                    .map_err(GameError::Extract)?;
+            if let Some(key) = &key {
+                let ui = static_ui::read_installed(&data_dir, key).map_err(GameError::StaticUi)?;
+                let static_rows = ui.catalog_rows();
+                stats.static_ui = static_rows.len();
+                rows.extend(static_rows);
+            }
             return Ok(Extraction { rows, stats });
         }
     }
@@ -255,6 +271,10 @@ pub enum GameError {
     Unity(UnityError),
     /// A row could not be extracted.
     Extract(ExtractError),
+    /// The UnityCN key could not be resolved.
+    Key(KeyError),
+    /// The static UI table could not be read.
+    StaticUi(StaticUiError),
     /// A game file could not be read.
     Io { path: PathBuf, source: io::Error },
     /// No wrapped archive exists in the raw packages.
@@ -272,6 +292,8 @@ impl std::fmt::Display for GameError {
             Self::Table(error) => write!(formatter, "{error}"),
             Self::Unity(error) => write!(formatter, "{error}"),
             Self::Extract(error) => write!(formatter, "{error}"),
+            Self::Key(error) => write!(formatter, "{error}"),
+            Self::StaticUi(error) => write!(formatter, "{error}"),
             Self::Io { path, source } => {
                 write!(formatter, "could not read {}: {source}", path.display())
             }
@@ -297,6 +319,8 @@ impl std::error::Error for GameError {
             Self::Table(error) => Some(error),
             Self::Unity(error) => Some(error),
             Self::Extract(error) => Some(error),
+            Self::Key(error) => Some(error),
+            Self::StaticUi(error) => Some(error),
             Self::Io { source, .. } => Some(source),
             _ => None,
         }

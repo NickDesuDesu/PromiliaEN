@@ -118,8 +118,7 @@ fn extract(output: &Path) -> Result<(), String> {
     check_install(&game)?;
     check_output(&game, output)?;
 
-    let extraction =
-        game::extract_installation(&game.data_dir()).map_err(|error| error.to_string())?;
+    let extraction = game::extract_installation(game.root()).map_err(|error| error.to_string())?;
     let bytes = catalog::render(&extraction.rows);
     write_file(output, &bytes)?;
     println!("{}", extraction.stats);
@@ -136,8 +135,7 @@ fn update(previous: &Path, output: &Path) -> Result<(), String> {
         .map_err(|error| format!("could not read {}: {error}", previous.display()))?;
     let previous = catalog::read_combined(&previous_bytes)
         .map_err(|error| format!("{}: {error}", previous.display()))?;
-    let extraction =
-        game::extract_installation(&game.data_dir()).map_err(|error| error.to_string())?;
+    let extraction = game::extract_installation(game.root()).map_err(|error| error.to_string())?;
     let (rows, stats) = carry::carry(&extraction.rows, &previous.rows);
     let bytes = catalog::render(&rows);
     write_file(output, &bytes)?;

@@ -49,6 +49,20 @@ shared strings (503 shared tables with unsupported layouts skipped), 113
 startup rows, and 0 static UI rows. The combined CSV is 38,209,765 bytes with
 SHA-256
 `caff136a543c1e0f4ded53b6afc818fbe5efa79193a8bbf250467beb3235f4cb`;
+A second capture includes static UI text (T-013). It uses the same staged
+originals plus the original `default_package` manifest, pack, and hash, and
+runs with `--require-static-ui` and the derived key:
+
+```powershell
+node reference/workers/extract_japanese.cjs tmp/baseline-game --output data/golden/japanese_local_with_static_ui.csv --require-static-ui
+```
+
+It reports 176,513 table rows, 0 shared strings, 113 startup rows, and 3,573
+static UI rows. The CSV is 38,851,548 bytes with SHA-256
+`cd76db8eb124d04434c63b54db43944ce6588d0c92204e13fe81d009c368b1bc`.
+The CLI baseline test prefers this capture when a local key is available and
+falls back to the static-UI-free capture otherwise.
+
 re-running the extraction reproduced that hash. `data/golden/key_selftest.txt`
 records the redacted self-test (exit 0, `[+] selftest PASS`) and the printed
 key's SHA-256. The Rust patcher derives the same key natively (`src/unitycn`):

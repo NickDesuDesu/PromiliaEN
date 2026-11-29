@@ -14,6 +14,7 @@ pub mod extract;
 pub mod game;
 pub mod package;
 pub mod pool;
+pub mod static_ui;
 pub mod tables;
 pub mod unity;
 pub mod unitycn;

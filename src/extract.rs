@@ -31,6 +31,8 @@ pub struct ExtractionStats {
     pub shared: usize,
     /// Startup rows.
     pub startup: usize,
+    /// Japanese static UI rows.
+    pub static_ui: usize,
     /// Base tables skipped because their layout is unsupported.
     pub skipped_shared: usize,
 }
@@ -40,8 +42,8 @@ impl fmt::Display for ExtractionStats {
         write!(
             formatter,
             "{} table rows, {} shared strings, {} startup strings, \
-             {} shared tables skipped",
-            self.table, self.shared, self.startup, self.skipped_shared
+             {} static UI rows, {} shared tables skipped",
+            self.table, self.shared, self.startup, self.static_ui, self.skipped_shared
         )
     }
 }
@@ -609,6 +611,7 @@ mod tests {
                 table: 2,
                 shared: 3,
                 startup: 3,
+                static_ui: 0,
                 skipped_shared: 0,
             }
         );

@@ -26,10 +26,12 @@ use crc32fast::hash as crc32;
 
 /// Manifest format version this reader understands.
 pub const MANIFEST_VERSION: &str = "2.3.1";
+/// Byte width of one bundle record.
+pub const BUNDLE_RECORD_SIZE: usize = 56;
+/// Byte width of one pack record.
+pub const PACK_RECORD_SIZE: usize = 48;
 const MANIFEST_MAGIC: &[u8; 4] = b"OOY\0";
 const ASSET_RECORD_SIZE: usize = 24;
-const BUNDLE_RECORD_SIZE: usize = 56;
-const PACK_RECORD_SIZE: usize = 48;
 const BASE38_DIGITS: &[u8; 38] = b" 0123456789abcdefghijklmnopqrstuvwxyz.";
 
 /// One pack (a `.r` file) declared by a manifest.
@@ -110,6 +112,9 @@ pub struct Manifest {
     asset_count: usize,
     bundles: Vec<BundleEntry>,
     packs: Vec<PackEntry>,
+    bundles_offset: usize,
+    packs_offset: usize,
+    raw_length: usize,
 }
 
 impl Manifest {
@@ -137,10 +142,14 @@ impl Manifest {
         // read bundles, but skipping them proves the record sizes are sane.
         let asset_count = cursor.table(ASSET_RECORD_SIZE)?;
         cursor.table(4)?;
+        let bundles_position = cursor.at;
         let bundles = read_bundle_table(&mut cursor)?;
+        let bundles_offset = bundles_position + 4;
         cursor.table(4)?;
         cursor.table(16)?;
+        let packs_position = cursor.at;
         let packs = read_pack_table(&mut cursor)?;
+        let packs_offset = packs_position + 4;
         if cursor.remaining() != 0 {
             return Err(PackageError::UnsupportedLayout {
                 detail: format!(
@@ -198,6 +207,9 @@ impl Manifest {
             asset_count,
             bundles,
             packs,
+            bundles_offset,
+            packs_offset,
+            raw_length: bytes.len(),
         })
     }
 
@@ -252,6 +264,102 @@ impl Manifest {
             .iter()
             .filter(move |bundle| bundle.pack_index == pack_index)
     }
+
+    /// Offset of the first bundle record in the raw manifest.
+    pub fn bundles_offset(&self) -> usize {
+        self.bundles_offset
+    }
+
+    /// Offset of the first pack record in the raw manifest.
+    pub fn packs_offset(&self) -> usize {
+        self.packs_offset
+    }
+
+    /// Length of the raw manifest this layout was parsed from.
+    pub fn raw_length(&self) -> usize {
+        self.raw_length
+    }
+
+    /// Update a bundle entry in a raw manifest buffer.
+    pub fn write_bundle(
+        &self,
+        bytes: &mut [u8],
+        index: usize,
+        size: u64,
+        crc32: u32,
+        offset: u64,
+    ) -> Result<(), PackageError> {
+        let at = self.record_offset(
+            self.bundles_offset,
+            index,
+            self.bundles.len(),
+            BUNDLE_RECORD_SIZE,
+            bytes.len(),
+        )?;
+        write_u64_le(bytes, at, size);
+        write_u32_le(bytes, at + 8, crc32);
+        write_u64_le(bytes, at + 36, offset);
+        Ok(())
+    }
+
+    /// Update a pack entry in a raw manifest buffer.
+    pub fn write_pack(
+        &self,
+        bytes: &mut [u8],
+        index: usize,
+        size: u64,
+        crc32: u32,
+    ) -> Result<(), PackageError> {
+        let at = self.record_offset(
+            self.packs_offset,
+            index,
+            self.packs.len(),
+            PACK_RECORD_SIZE,
+            bytes.len(),
+        )?;
+        write_u64_le(bytes, at + 32, size);
+        write_u32_le(bytes, at + 44, crc32);
+        Ok(())
+    }
+
+    fn record_offset(
+        &self,
+        table_offset: usize,
+        index: usize,
+        count: usize,
+        width: usize,
+        length: usize,
+    ) -> Result<usize, PackageError> {
+        if index >= count || length != self.raw_length {
+            return Err(PackageError::ManifestWrite {
+                detail: "the manifest buffer does not match its parsed layout".to_owned(),
+            });
+        }
+        let at =
+            table_offset
+                .checked_add(index.checked_mul(width).ok_or_else(|| {
+                    PackageError::ManifestWrite {
+                        detail: "record offset overflows".to_owned(),
+                    }
+                })?)
+                .ok_or_else(|| PackageError::ManifestWrite {
+                    detail: "record offset overflows".to_owned(),
+                })?;
+        if at + width > length {
+            return Err(PackageError::ManifestWrite {
+                detail: "the record is outside the manifest".to_owned(),
+            });
+        }
+        Ok(at)
+    }
+}
+
+fn write_u32_le(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u64_le(bytes: &mut [u8], at: usize, value: u64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
 fn read_bundle_table(
@@ -725,6 +833,8 @@ pub enum PackageError {
     },
     /// A file could not be opened or read.
     Io { path: PathBuf, source: io::Error },
+    /// A raw manifest buffer could not be updated in place.
+    ManifestWrite { detail: String },
 }
 
 impl fmt::Display for PackageError {
@@ -801,6 +911,9 @@ impl fmt::Display for PackageError {
             ),
             Self::Io { path, source } => {
                 write!(formatter, "could not read {}: {source}", path.display())
+            }
+            Self::ManifestWrite { detail } => {
+                write!(formatter, "could not update the package manifest: {detail}")
             }
         }
     }

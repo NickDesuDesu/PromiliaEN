@@ -103,6 +103,7 @@ fn extract_writes_the_combined_catalog() {
 
     assert!(stdout.contains("2 table rows"), "{stdout}");
     assert!(stdout.contains("1 startup strings"), "{stdout}");
+    assert!(stdout.contains("0 static UI rows"), "{stdout}");
     let produced = fs::read(&output).expect("read output");
     assert_eq!(produced, expected_catalog());
 }
