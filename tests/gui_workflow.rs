@@ -108,6 +108,30 @@ fn backup_manifest(state: &Path) -> Option<PathBuf> {
     None
 }
 
+fn newest_log(state: &Path) -> String {
+    let mut files = fs::read_dir(state.join("logs"))
+        .expect("read the logs folder")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
+        .collect::<Vec<PathBuf>>();
+    files.sort_by_key(|path| fs::metadata(path).and_then(|m| m.modified()).ok());
+    let path = files.last().expect("a session log");
+    fs::read_to_string(path).expect("read the session log")
+}
+
+/// Every session log, because the workflow opens several windows.
+fn all_logs(state: &Path) -> String {
+    let mut text = String::new();
+    for entry in fs::read_dir(state.join("logs")).expect("read the logs folder") {
+        let path = entry.expect("log entry").path();
+        if path.extension().is_some_and(|extension| extension == "log") {
+            text.push_str(&fs::read_to_string(&path).unwrap_or_default());
+        }
+    }
+    text
+}
+
 #[test]
 fn launch_game_records_the_argument_and_working_directory() {
     const STANDIN: &str = r#"
@@ -181,6 +205,9 @@ fn main() {
         "exactly one launcher argument:\n{text}"
     );
     ui::close_and_wait(&mut session, window);
+    let log = newest_log(&temp.path().join("state"));
+    assert!(log.contains("launch start:"), "{log}");
+    assert!(log.contains("launch spawned:"), "{log}");
 }
 
 #[test]
@@ -215,6 +242,9 @@ fn a_broken_executable_reports_a_launch_error() {
         status(window)
     );
     ui::close_and_wait(&mut session, window);
+    let log = newest_log(&temp.path().join("state"));
+    assert!(log.contains("launch failed:"), "{log}");
+    assert!(log.contains("AzurPromiliaJP.exe"), "{log}");
 }
 
 #[test]
@@ -478,4 +508,9 @@ fn the_numbered_steps_extract_update_install_and_restore() {
     );
     assert!(!enabled(window, ID_RESTORE), "the backup was consumed");
     ui::close_and_wait(&mut session, window);
+    let log = all_logs(&state);
+    assert!(log.contains("extract outcome: success"), "{log}");
+    assert!(log.contains("update outcome: success"), "{log}");
+    assert!(log.contains("apply outcome: success"), "{log}");
+    assert!(log.contains("restore outcome: success"), "{log}");
 }

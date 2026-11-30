@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::catalog::Row;
 use crate::codec::{Codec, CodecError, WRAPPED_HEADER_SIZE};
 use crate::config::{GAME_DATA_DIR, ProcessEnvironment};
+use crate::diag;
 use crate::extract::{self, ExtractError, ExtractionStats};
 use crate::package::{BundleEntry, Package, PackageError, PackageLayer};
 use crate::pool::{Pool, PoolError};
@@ -40,28 +41,65 @@ pub struct Extraction {
 pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
     let data_dir = game_root.join(GAME_DATA_DIR);
     let key = match unitycn::resolve_key(game_root, &ProcessEnvironment) {
-        Ok(key) => Some(key),
-        Err(KeyError::MissingFile { .. }) => None,
+        Ok(key) => {
+            diag::info("extract", "key", "the static UI key is available");
+            Some(key)
+        }
+        Err(KeyError::MissingFile { .. }) => {
+            diag::info("extract", "key", "the static UI key is unavailable");
+            None
+        }
         Err(error) => return Err(GameError::Key(error)),
     };
+    diag::info("extract", "startup", "reading resources.assets");
     let startup_csv = read_startup_csv(&data_dir)?;
+    diag::info("extract", "scan", "collecting wrapped archives");
     let candidates = collect_candidates(&data_dir)?;
     if candidates.is_empty() {
         return Err(GameError::NoWrappedArchives {
             data_dir: data_dir.to_path_buf(),
         });
     }
+    diag::info(
+        "extract",
+        "scan",
+        &format!("{} candidate archives", candidates.len()),
+    );
 
     let mut last_codec_error = None;
-    for group in group_candidates(candidates) {
+    for (group_index, group) in group_candidates(candidates).into_iter().enumerate() {
+        diag::info(
+            "extract",
+            "group",
+            &format!(
+                "group {} of candidates carries {} archives",
+                group_index + 1,
+                group.candidates.len()
+            ),
+        );
         let mut archives = Vec::with_capacity(group.candidates.len());
-        for candidate in &group.candidates {
+        for (index, candidate) in group.candidates.iter().enumerate() {
+            if index > 0 && index % 200 == 0 {
+                diag::info(
+                    "extract",
+                    "load",
+                    &format!(
+                        "group {} archives {index}/{} read",
+                        group_index + 1,
+                        group.candidates.len()
+                    ),
+                );
+            }
             archives.push(candidate.load()?);
         }
         let references = archives.iter().map(Vec::as_slice).collect::<Vec<&[u8]>>();
         let codec = match Codec::recover(&references) {
-            Ok(codec) => codec,
+            Ok(codec) => {
+                diag::info("extract", "codec", "wrapped archive codec recovered");
+                codec
+            }
             Err(error) => {
+                diag::warn("extract", "codec", &error.to_string());
                 last_codec_error = Some(error);
                 continue;
             }
@@ -98,6 +136,15 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
                 }
             }
         }
+        diag::info(
+            "extract",
+            "decode",
+            &format!(
+                "{} verified pools, {} verified table archives",
+                pools.len(),
+                tables.len()
+            ),
+        );
 
         for pool in &pools {
             let Some(table) = tables
@@ -106,17 +153,31 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
             else {
                 continue;
             };
+            diag::info(
+                "extract",
+                "pair",
+                &format!(
+                    "{} revision {} (table archive found)",
+                    pool.layer, pool.revision
+                ),
+            );
             let pool_reader = Pool::parse(&pool.payload).map_err(GameError::Pool)?;
             let table_reader = LanguageTables::parse(&table.payload).map_err(GameError::Table)?;
             let (mut rows, mut stats) =
                 extract::extract_rows(&table_reader, &pool_reader, &startup_csv)
                     .map_err(GameError::Extract)?;
             if let Some(key) = &key {
+                diag::info(
+                    "extract",
+                    "static_ui",
+                    "reading the Japanese static UI table",
+                );
                 let ui = static_ui::read_installed(&data_dir, key).map_err(GameError::StaticUi)?;
                 let static_rows = ui.catalog_rows();
                 stats.static_ui = static_rows.len();
                 rows.extend(static_rows);
             }
+            diag::info("extract", "done", &format!("{stats}"));
             return Ok(Extraction { rows, stats });
         }
     }
@@ -182,7 +243,28 @@ fn collect_candidates(data_dir: &Path) -> Result<Vec<Candidate>, GameError> {
         let layers = Package::layers(data_dir, package_name).map_err(GameError::Package)?;
         for package in layers {
             let manifest = package.manifest().map_err(GameError::Package)?;
-            for bundle in manifest.bundles() {
+            diag::info(
+                "extract",
+                "package",
+                &format!(
+                    "{package_name} {} revision {} ({} bundles)",
+                    package.layer(),
+                    package.revision(),
+                    manifest.bundles().len()
+                ),
+            );
+            for (index, bundle) in manifest.bundles().iter().enumerate() {
+                if index > 0 && index % 10_000 == 0 {
+                    diag::info(
+                        "extract",
+                        "scan",
+                        &format!(
+                            "{package_name} revision {}: {index}/{} bundles inspected",
+                            package.revision(),
+                            manifest.bundles().len()
+                        ),
+                    );
+                }
                 let path = match package.bundle_path(&manifest, bundle) {
                     Ok(path) => path,
                     Err(PackageError::PackNotFound { .. }) => continue,
@@ -203,6 +285,16 @@ fn collect_candidates(data_dir: &Path) -> Result<Vec<Candidate>, GameError> {
                     header_hash: Sha256::digest(header).into(),
                 });
             }
+            diag::info(
+                "extract",
+                "package",
+                &format!(
+                    "{package_name} {} revision {} done; {} candidates so far",
+                    package.layer(),
+                    package.revision(),
+                    candidates.len()
+                ),
+            );
         }
     }
     Ok(candidates)

@@ -17,6 +17,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use std::{error, fmt};
 
 use sha2::{Digest, Sha256};
@@ -26,6 +27,7 @@ use crate::backup::{Backup, BackupError};
 use crate::carry::CarryStats;
 use crate::catalog::{self, CatalogError};
 use crate::config::{Environment, GAME_DATA_DIR};
+use crate::diag;
 use crate::extract::ExtractionStats;
 use crate::game::{self, GameError};
 use crate::unitycn::UnityKey;
@@ -493,6 +495,31 @@ impl Installation {
     /// can trust the result. The window runs this in the background; apply
     /// runs it under the exclusive lock immediately before writing.
     pub fn patch_status(&self) -> Result<PatchStatus, OpsError> {
+        let result = self.patch_status_run();
+        match &result {
+            Ok(status) => diag::info(
+                "status",
+                "check",
+                &format!(
+                    "install={} {} files={} installed={} restorable={} backup={}",
+                    self.root.display(),
+                    status.summary(),
+                    status.files,
+                    status.installed,
+                    status.restorable,
+                    status
+                        .backup
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "(none)".to_owned())
+                ),
+            ),
+            Err(error) => diag::failure_from("status", "check", error),
+        }
+        result
+    }
+
+    fn patch_status_run(&self) -> Result<PatchStatus, OpsError> {
         match self.backup_state()? {
             BackupState::None => Ok(PatchStatus::no_record()),
             BackupState::EmptyRecord { directory } => Ok(PatchStatus::empty_record(directory)),
@@ -576,12 +603,49 @@ impl Installation {
 
     /// Extract the current Japanese catalog to `output`.
     pub fn extract_catalog(&self, output: &Path) -> Result<ExtractReport, OpsError> {
+        diag::info(
+            "extract",
+            "start",
+            &format!(
+                "install={} output={}",
+                self.root.display(),
+                output.display()
+            ),
+        );
+        let result = self.extract_catalog_run(output);
+        log_outcome("extract", &result);
+        result
+    }
+
+    fn extract_catalog_run(&self, output: &Path) -> Result<ExtractReport, OpsError> {
+        diag::info(
+            "extract",
+            "lock",
+            "waiting for the shared installation lock",
+        );
         let _lock = self.lock_shared()?;
+        diag::info("extract", "verify", "checking the installation layout");
         self.verify()?;
         self.check_output(output)?;
+        diag::info(
+            "extract",
+            "scan",
+            &format!("reading {}", self.root.display()),
+        );
         let extraction = game::extract_installation(&self.root).map_err(OpsError::Game)?;
         let bytes = catalog::render(&extraction.rows);
+        diag::info(
+            "extract",
+            "write",
+            &format!(
+                "{} rows ({} bytes) to {}",
+                extraction.rows.len(),
+                bytes.len(),
+                output.display()
+            ),
+        );
         write_new_file(output, &bytes)?;
+        diag::info("extract", "summary", &extraction.stats.to_string());
         Ok(ExtractReport {
             stats: extraction.stats,
             path: output.to_path_buf(),
@@ -590,9 +654,32 @@ impl Installation {
 
     /// Extract the current catalog and carry translations from `previous`.
     pub fn update_catalog(&self, previous: &Path, output: &Path) -> Result<UpdateReport, OpsError> {
+        diag::info(
+            "update",
+            "start",
+            &format!(
+                "install={} previous={} output={}",
+                self.root.display(),
+                previous.display(),
+                output.display()
+            ),
+        );
+        let result = self.update_catalog_run(previous, output);
+        log_outcome("update", &result);
+        result
+    }
+
+    fn update_catalog_run(&self, previous: &Path, output: &Path) -> Result<UpdateReport, OpsError> {
+        diag::info("update", "lock", "waiting for the shared installation lock");
         let _lock = self.lock_shared()?;
+        diag::info("update", "verify", "checking the installation layout");
         self.verify()?;
         self.check_output(output)?;
+        diag::info(
+            "update",
+            "previous",
+            &format!("reading {}", previous.display()),
+        );
         let previous_bytes = fs::read(previous).map_err(|source| OpsError::Io {
             path: previous.to_path_buf(),
             source,
@@ -602,9 +689,52 @@ impl Installation {
                 path: previous.to_path_buf(),
                 error,
             })?;
+        diag::info(
+            "update",
+            "previous",
+            &format!(
+                "{} rows, {} translated",
+                previous.rows.len(),
+                previous.translated
+            ),
+        );
+        let extraction_started = Instant::now();
+        diag::info(
+            "update",
+            "scan",
+            &format!("reading {}", self.root.display()),
+        );
         let extraction = game::extract_installation(&self.root).map_err(OpsError::Game)?;
+        diag::info(
+            "update",
+            "scan",
+            &format!(
+                "{} rows in {:.3}s",
+                extraction.rows.len(),
+                extraction_started.elapsed().as_secs_f64()
+            ),
+        );
+        let carry_started = Instant::now();
         let (rows, stats) = crate::carry::carry(&extraction.rows, &previous.rows);
+        diag::info(
+            "update",
+            "carry",
+            &format!(
+                "{} rows, {} carried ({} remapped), {} changed, {} missing in {:.3}s",
+                rows.len(),
+                stats.carried,
+                stats.remapped,
+                stats.changed,
+                stats.missing,
+                carry_started.elapsed().as_secs_f64()
+            ),
+        );
         let bytes = catalog::render(&rows);
+        diag::info(
+            "update",
+            "write",
+            &format!("{} bytes to {}", bytes.len(), output.display()),
+        );
         write_new_file(output, &bytes)?;
         Ok(UpdateReport {
             stats,
@@ -618,17 +748,48 @@ impl Installation {
         catalog_path: &Path,
         key: Option<&UnityKey>,
     ) -> Result<ApplyReport, OpsError> {
+        diag::info(
+            "apply",
+            "start",
+            &format!(
+                "install={} catalog={}",
+                self.root.display(),
+                catalog_path.display()
+            ),
+        );
+        let result = self.apply_catalog_run(catalog_path, key);
+        log_outcome("apply", &result);
+        result
+    }
+
+    fn apply_catalog_run(
+        &self,
+        catalog_path: &Path,
+        key: Option<&UnityKey>,
+    ) -> Result<ApplyReport, OpsError> {
+        diag::info(
+            "apply",
+            "lock",
+            "waiting for the exclusive installation lock",
+        );
         let _lock = self.lock_exclusive()?;
+        diag::info("apply", "verify", "checking the installation layout");
         self.verify()?;
         let patch = self.patch_status()?;
         match patch.kind {
             PatchKind::NoRecord | PatchKind::EmptyRecord => {}
             _ => {
+                diag::warn("apply", "blocked", &patch.install_block());
                 return Err(OpsError::InstallBlocked {
                     detail: patch.install_block(),
                 });
             }
         }
+        diag::info(
+            "apply",
+            "catalog",
+            &format!("reading {}", catalog_path.display()),
+        );
         let bytes = fs::read(catalog_path).map_err(|source| OpsError::Io {
             path: catalog_path.to_path_buf(),
             source,
@@ -637,14 +798,30 @@ impl Installation {
             path: catalog_path.to_path_buf(),
             error,
         })?;
+        diag::info(
+            "apply",
+            "catalog",
+            &format!(
+                "{} rows, {} translated",
+                parsed.rows.len(),
+                parsed.translated
+            ),
+        );
         if parsed.translated == 0 {
+            diag::warn("apply", "blocked", "the catalog has 0 translated rows");
             return Err(OpsError::NoTranslations {
                 path: catalog_path.to_path_buf(),
             });
         }
         let recovered_empty = patch.kind == PatchKind::EmptyRecord;
         if recovered_empty {
+            diag::info(
+                "backup",
+                "recover",
+                &format!("retiring the empty record in {}", self.backup.display()),
+            );
             self.retire_empty_record()?;
+            diag::info("backup", "recover", "the empty record was removed");
         }
         if self.build.exists() {
             fs::remove_dir_all(&self.build).map_err(|source| OpsError::Io {
@@ -652,10 +829,43 @@ impl Installation {
                 source,
             })?;
         }
+        diag::info(
+            "apply",
+            "stage",
+            &format!("building under {}", self.build.display()),
+        );
         let build =
             apply::build(&self.root, &parsed.rows, key, &self.build).map_err(OpsError::Apply)?;
+        diag::info(
+            "apply",
+            "stage",
+            &format!("{} files staged; {}", build.files.len(), build.stats),
+        );
+        diag::info(
+            "backup",
+            "create",
+            &format!(
+                "{} target files into {}",
+                build.files.len(),
+                self.backup.display()
+            ),
+        );
         let installed =
             apply::install(&self.root, &build, &self.backup, None).map_err(OpsError::Apply)?;
+        diag::info(
+            "apply",
+            "install",
+            &format!(
+                "{} files written{}",
+                installed.files,
+                if installed.partial { " (partial)" } else { "" }
+            ),
+        );
+        diag::info(
+            "apply",
+            "summary",
+            &format!("{}; originals in {}", build.stats, self.backup.display()),
+        );
         Ok(ApplyReport {
             stats: build.stats,
             installed,
@@ -667,9 +877,28 @@ impl Installation {
 
     /// Restore the originals recorded for this installation.
     pub fn restore(&self) -> Result<RestoreReport, OpsError> {
+        diag::info(
+            "restore",
+            "start",
+            &format!("install={}", self.root.display()),
+        );
+        let result = self.restore_run();
+        log_outcome("restore", &result);
+        result
+    }
+
+    fn restore_run(&self) -> Result<RestoreReport, OpsError> {
+        diag::info(
+            "restore",
+            "lock",
+            "waiting for the exclusive installation lock",
+        );
         let _lock = self.lock_exclusive()?;
+        diag::info("restore", "verify", "checking the installation layout");
         self.verify()?;
+        diag::info("restore", "discover", "looking for a backup record");
         let Some(location) = self.backup_location()? else {
+            diag::warn("restore", "discover", "no backup record was found");
             return Err(OpsError::NoBackup {
                 install: self.root.clone(),
                 searched: self.searched_backups(),
@@ -677,11 +906,36 @@ impl Installation {
         };
         let backup = Backup::open(location.directory()).map_err(OpsError::Backup)?;
         let files = backup.files().len();
+        diag::info(
+            "restore",
+            "discover",
+            &format!(
+                "{} files in {}{}",
+                files,
+                location.directory().display(),
+                if location.is_legacy() {
+                    " (legacy)"
+                } else {
+                    ""
+                }
+            ),
+        );
+        diag::info(
+            "restore",
+            "verify",
+            "checking every backup copy and destination",
+        );
         apply::restore(location.directory()).map_err(OpsError::Apply)?;
+        diag::info("restore", "install", &format!("{files} files restored"));
         fs::remove_dir_all(location.directory()).map_err(|source| OpsError::Io {
             path: location.directory().to_path_buf(),
             source,
         })?;
+        diag::info(
+            "restore",
+            "cleanup",
+            &format!("removed {}", location.directory().display()),
+        );
         Ok(RestoreReport {
             files,
             source: location,
@@ -719,6 +973,14 @@ impl Installation {
             });
         }
         Ok(())
+    }
+}
+
+/// Record the end of a shared operation and its error chain.
+fn log_outcome<T>(operation: &str, result: &Result<T, OpsError>) {
+    match result {
+        Ok(_) => diag::info(operation, "outcome", "success"),
+        Err(error) => diag::failure_from(operation, "outcome", error),
     }
 }
 

@@ -12,6 +12,7 @@ pub mod carry;
 pub mod catalog;
 pub mod codec;
 pub mod config;
+pub mod diag;
 pub mod extract;
 pub mod game;
 pub mod gui;

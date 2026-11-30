@@ -56,6 +56,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::ProcessEnvironment;
+use crate::diag;
 use crate::gui::icon;
 use crate::gui::layout::{CLIENT_HEIGHT, CLIENT_WIDTH, Layout};
 use crate::gui::settings::{self, Settings};
@@ -97,14 +98,29 @@ pub fn run() -> Result<ExitCode, String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    let log_start = diag::start(diag::EntryPoint::Gui);
     let loaded = settings::load_default(&ProcessEnvironment);
+    match &loaded.path {
+        Ok(path) => diag::info("settings", "load", &format!("{}", path.display())),
+        Err(error) => diag::warn("settings", "load", error),
+    }
+    if let Some(warning) = &loaded.warning {
+        diag::warn("settings", "load", warning);
+    }
     let mut app = Box::new(App::new(loaded, true, None));
+    if let Err(error) = log_start {
+        app.log_problem = Some(error);
+    }
     app.prepare();
     create_window(&mut app, true)?;
     app.show();
     let code = message_loop(&app)?;
     app.cleanup();
     unregister_window_class();
+    diag::finish("the window closed");
+    if let Some(error) = diag::write_error() {
+        eprintln!("Warning: {error}");
+    }
     Ok(code)
 }
 
@@ -165,7 +181,9 @@ struct App {
     catalog_problem: Option<Problem>,
     settings_warning: Option<String>,
     save_problem: Option<String>,
+    log_problem: Option<String>,
     patch: PatchWatcher,
+    last_readiness: Option<validate::Readiness>,
     busy: Option<&'static str>,
     pending: Option<Arc<Mutex<Option<TaskOutcome>>>>,
     pending_check: Option<Arc<Mutex<Option<(u64, Result<PatchStatus, String>)>>>>,
@@ -255,7 +273,9 @@ impl App {
             catalog_problem: None,
             settings_warning: loaded.warning,
             save_problem: None,
+            log_problem: None,
             patch: PatchWatcher::default(),
+            last_readiness: None,
             busy: None,
             pending: None,
             pending_check: None,
@@ -599,14 +619,48 @@ impl App {
         self.catalog_problem = None;
         if let Some(path) = &self.settings.game_dir {
             match validate::check_game_folder(path) {
-                Ok(folder) => self.game = Some(folder),
-                Err(problem) => self.game_problem = Some(problem),
+                Ok(folder) => {
+                    diag::info(
+                        "game",
+                        "validate",
+                        &format!(
+                            "{} (data {}, executable {})",
+                            folder.root.display(),
+                            folder.data_dir.display(),
+                            if folder.executable_found {
+                                "found"
+                            } else {
+                                "missing"
+                            }
+                        ),
+                    );
+                    self.game = Some(folder);
+                }
+                Err(problem) => {
+                    diag::warn("game", "validate", &problem.detail);
+                    self.game_problem = Some(problem);
+                }
             }
         }
         if let Some(path) = &self.settings.translation_csv {
             match validate::check_catalog(path) {
-                Ok(catalog) => self.catalog = Some(catalog),
-                Err(problem) => self.catalog_problem = Some(problem),
+                Ok(catalog) => {
+                    diag::info(
+                        "csv",
+                        "validate",
+                        &format!(
+                            "{}: {} rows, {} translated",
+                            catalog.path.display(),
+                            catalog.rows,
+                            catalog.translated
+                        ),
+                    );
+                    self.catalog = Some(catalog);
+                }
+                Err(problem) => {
+                    diag::warn("csv", "validate", &problem.detail);
+                    self.catalog_problem = Some(problem);
+                }
             }
         }
     }
@@ -683,6 +737,9 @@ impl App {
         if let Some(problem) = &self.save_problem {
             lines.push(problem.clone());
         }
+        if let Some(problem) = &self.log_problem {
+            lines.push(problem.clone());
+        }
         if lines.is_empty() {
             match (&self.game, &self.catalog) {
                 (Some(game), Some(catalog)) => {
@@ -726,6 +783,11 @@ impl App {
     }
 
     fn refresh_controls(&mut self) {
+        if self.log_problem.is_none() {
+            if let Some(error) = diag::write_error() {
+                self.log_problem = Some(error);
+            }
+        }
         let game_path = self
             .settings
             .game_dir
@@ -774,8 +836,24 @@ impl App {
     }
 
     /// Enable only the actions that make sense for the current selections.
-    fn refresh_enabled(&self) {
+    fn refresh_enabled(&mut self) {
         let readiness = self.readiness();
+        if self.last_readiness != Some(readiness) {
+            diag::info(
+                "readiness",
+                "state",
+                &format!(
+                    "extract={} update={} install={} restore={} launch={} install_note={:?}",
+                    readiness.extract,
+                    readiness.update,
+                    readiness.install,
+                    readiness.restore,
+                    readiness.launch,
+                    readiness.install_note
+                ),
+            );
+            self.last_readiness = Some(readiness);
+        }
         unsafe {
             EnableWindow(self.controls.extract, readiness.extract as i32);
             EnableWindow(self.controls.update, readiness.update as i32);
@@ -790,6 +868,7 @@ impl App {
     /// Start a background patch check for the selected installation.
     fn start_patch_check(&mut self) {
         let Some(game) = self.game.clone() else {
+            diag::info("status", "check", "skipped: no game folder is selected");
             self.patch.clear();
             self.pending_check = None;
             self.refresh_controls();
@@ -798,6 +877,7 @@ impl App {
         let store = match Store::from_environment(&ProcessEnvironment) {
             Ok(store) => store,
             Err(error) => {
+                diag::warn("status", "check", &error.to_string());
                 self.patch.fail(error.to_string());
                 self.pending_check = None;
                 self.refresh_controls();
@@ -805,6 +885,11 @@ impl App {
             }
         };
         let check = self.patch.begin(store.installation(&game.root));
+        diag::info(
+            "status",
+            "check",
+            &format!("started for {}", game.root.display()),
+        );
         let slot = Arc::new(Mutex::new(None));
         self.pending_check = Some(Arc::clone(&slot));
         let window_address = self.window as isize;
@@ -847,8 +932,10 @@ impl App {
 
     fn choose_game_folder(&mut self) {
         let Some(folder) = pick_folder(self.window) else {
+            diag::info("game", "select", "cancelled by the user");
             return;
         };
+        diag::info("game", "select", &format!("{}", folder.display()));
         self.settings.game_dir = Some(folder);
         self.last_message = None;
         self.save_problem = self.persist();
@@ -858,8 +945,10 @@ impl App {
 
     fn choose_catalog(&mut self) {
         let Some(csv) = pick_catalog(self.window, self.settings.translation_csv.as_deref()) else {
+            diag::info("csv", "select", "cancelled by the user");
             return;
         };
+        diag::info("csv", "select", &format!("{}", csv.display()));
         self.settings.translation_csv = Some(csv);
         self.last_message = None;
         self.save_problem = self.persist();
@@ -879,9 +968,15 @@ impl App {
             .or_else(|| std::env::current_dir().ok());
         let Some(picked) = pick_save_path(self.window, title, default_name, initial.as_deref())
         else {
+            diag::info("export", "cancel", title);
             return None;
         };
         if picked.exists() {
+            diag::warn(
+                "export",
+                "refused",
+                &format!("{} already exists", picked.display()),
+            );
             self.last_message = Some(format!(
                 "{} already exists. Choose a new output file; the existing file was not changed.",
                 picked.display()
@@ -898,12 +993,14 @@ impl App {
             return;
         }
         let Some(game) = self.game.clone() else {
+            diag::warn("task", "skip", "no valid game folder is selected");
             self.last_message = Some("Choose a valid game folder first.".to_owned());
             self.refresh_controls();
             return;
         };
         let catalog_path = self.settings.translation_csv.clone();
         if matches!(kind, TaskKind::Update | TaskKind::Apply) && catalog_path.is_none() {
+            diag::warn("task", "skip", "no translation CSV is selected");
             self.last_message = Some("Choose a translation CSV first.".to_owned());
             self.refresh_controls();
             return;
@@ -914,11 +1011,29 @@ impl App {
                 .as_ref()
                 .is_none_or(|catalog| catalog.translated == 0)
         {
+            diag::warn("task", "skip", "the catalog has 0 translated rows");
             self.last_message = Some(validate::NO_TRANSLATIONS.to_owned());
             self.refresh_controls();
             return;
         }
         let window_address = self.window as isize;
+        diag::info(
+            "task",
+            "start",
+            &format!(
+                "{} install={} catalog={} output={}",
+                kind.label(),
+                game.root.display(),
+                catalog_path
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "(none)".to_owned()),
+                output
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "(none)".to_owned())
+            ),
+        );
         let pending = Arc::new(Mutex::new(None));
         self.pending = Some(Arc::clone(&pending));
         self.busy = Some(kind.progress());
@@ -948,6 +1063,10 @@ impl App {
         self.busy = None;
         let mut kind = None;
         if let Some(outcome) = outcome {
+            match &outcome.result {
+                Ok(message) => diag::info("task", "done", message),
+                Err(error) => diag::failure("task", "failed", error),
+            }
             kind = Some(outcome.kind);
             match outcome.result {
                 Ok(message) => {
@@ -1002,15 +1121,26 @@ impl App {
         let executable =
             std::path::absolute(&game.executable).unwrap_or_else(|_| game.executable.clone());
         let directory = std::path::absolute(&game.root).unwrap_or_else(|_| game.root.clone());
+        diag::info(
+            "launch",
+            "start",
+            &format!("{} in {}", executable.display(), directory.display()),
+        );
         match std::process::Command::new(&executable)
             .arg(LAUNCH_ARGUMENT)
             .current_dir(&directory)
             .spawn()
         {
-            Ok(_) => {
+            Ok(child) => {
+                diag::info("launch", "spawned", &format!("pid={}", child.id()));
                 self.last_message = Some(format!("Started {}.", executable.display()));
             }
             Err(error) => {
+                diag::failure(
+                    "launch",
+                    "failed",
+                    &format!("{}: {error}", executable.display()),
+                );
                 self.last_message = Some(format!(
                     "The game could not be started: {error}. Check that {} can run, then try \
                      again.",
@@ -1050,9 +1180,18 @@ impl App {
             return None;
         }
         let path = self.settings_path.as_ref()?;
-        settings::save(path, &self.settings)
-            .err()
-            .map(|error| format!("Your selection works, but it could not be remembered: {error}"))
+        match settings::save(path, &self.settings) {
+            Ok(()) => {
+                diag::info("settings", "save", &format!("{}", path.display()));
+                None
+            }
+            Err(error) => {
+                let message =
+                    format!("Your selection works, but it could not be remembered: {error}");
+                diag::warn("settings", "save", &message);
+                Some(message)
+            }
+        }
     }
 
     fn on_dpi_changed(&mut self, wparam: WPARAM) {

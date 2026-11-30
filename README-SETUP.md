@@ -108,6 +108,8 @@ Run the built binary with `cargo run --locked -- <command>`:
 
 Backups and staging live under `%LOCALAPPDATA%\PromiliaEN\installations\<game folder>-<hash>\`, keyed by the selected installation, so an apply started from Explorer can be restored from a different terminal. Set `PROMILIAEN_STATE_DIR` to move that folder. A `tmp/backup` left by an older build is still restored, but only when its manifest records files inside the selected installation; another installation's backup is left alone.
 
+Every command and window run also writes a timestamped session log to `%LOCALAPPDATA%\PromiliaEN\logs\` (moved with `PROMILIAEN_STATE_DIR`). A log records the operation and phase, package and table names, counts, elapsed time, skip reasons, and the full error chain, but never game text, translations, or key material; the 20 newest sessions are kept and one session stops after a size cap. If the log folder or file cannot be written, the patcher still runs and reports the log problem on stderr or in the window without replacing the operation's own result. Set `PROMILIAEN_STATE_DIR` to a writable folder if the default is not available.
+
 The game folder resolves from `--game-dir`, else `PROMILIAEN_GAME_DIR`, else `config/game.local.json`. The patcher derives the UnityCN bundle key from the installed game when an operation needs it; set `PROMILIAEN_UNITY_KEY` to the 16-byte key to override derivation.
 
 ## Desktop window

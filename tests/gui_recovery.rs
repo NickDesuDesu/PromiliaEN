@@ -75,6 +75,18 @@ fn write_empty_manifest(state: &Path, game: &Path) {
     .expect("write empty manifest");
 }
 
+fn newest_log(state: &Path) -> String {
+    let mut files = fs::read_dir(state.join("logs"))
+        .expect("read the logs folder")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
+        .collect::<Vec<PathBuf>>();
+    files.sort_by_key(|path| fs::metadata(path).and_then(|m| m.modified()).ok());
+    let path = files.last().expect("a session log");
+    fs::read_to_string(path).expect("read the session log")
+}
+
 fn translated_row() -> Row {
     let mut row = Row::new(
         RowKind::Table,
@@ -161,4 +173,7 @@ fn an_empty_record_is_cleared_by_install_and_the_originals_return() {
     );
     assert_eq!(snapshot(&game), original, "every original byte returned");
     ui::close_and_wait(&mut session, window);
+    let log = newest_log(&state);
+    assert!(log.contains("backup recover:"), "{log}");
+    assert!(log.contains("the empty record was removed"), "{log}");
 }

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use promiliaen::config::{
     self, GAME_DIR_FLAG, GameDir, GameDirSource, ProcessEnvironment, resolve_game_dir_with,
 };
+use promiliaen::diag;
 use promiliaen::ops::{Installation, Store};
 use promiliaen::unitycn::{self, KeyError, UnityKey};
 
@@ -40,14 +41,27 @@ struct Invocation {
 }
 
 fn main() -> ExitCode {
+    if let Err(error) = diag::start(diag::EntryPoint::Cli) {
+        eprintln!("Warning: {error}");
+    }
     let args = env::args_os().skip(1).collect::<Vec<_>>();
-    match run(&args) {
-        Ok(code) => code,
+    diag::info("startup", "command", &format!("{args:?}"));
+    let code = match run(&args) {
+        Ok(code) => {
+            diag::finish("the command finished");
+            code
+        }
         Err(message) => {
+            diag::failure("command", "failed", &message);
+            diag::finish("the command failed");
             eprintln!("Error: {message}");
             ExitCode::FAILURE
         }
+    };
+    if let Some(error) = diag::write_error() {
+        eprintln!("Warning: {error}");
     }
+    code
 }
 
 /// Split the global options from the command words.
@@ -134,8 +148,25 @@ fn is_help(command: &OsString) -> bool {
 
 fn resolve_game(game_dir: Option<&std::ffi::OsStr>) -> Result<GameDir, String> {
     let config_path = Path::new(config::CONFIG_PATH);
-    resolve_game_dir_with(game_dir, config_path, &ProcessEnvironment)
-        .map_err(|error| error.to_string())
+    match resolve_game_dir_with(game_dir, config_path, &ProcessEnvironment) {
+        Ok(game) => {
+            let source = match game.source() {
+                GameDirSource::CommandLine => GAME_DIR_FLAG.to_owned(),
+                GameDirSource::Environment => config::GAME_DIR_ENV.to_owned(),
+                GameDirSource::ConfigFile(path) => path.display().to_string(),
+            };
+            diag::info(
+                "game",
+                "resolve",
+                &format!("{} (source: {source})", game.root().display()),
+            );
+            Ok(game)
+        }
+        Err(error) => {
+            diag::warn("game", "resolve", &error.to_string());
+            Err(error.to_string())
+        }
+    }
 }
 
 fn optional_key(game: &GameDir) -> Result<Option<UnityKey>, String> {
@@ -186,6 +217,7 @@ fn restore(game_dir: Option<&std::ffi::OsStr>) -> Result<(), String> {
 }
 
 fn doctor(game_dir: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    diag::info("doctor", "start", "checking the resolved installation");
     let game = resolve_game(game_dir)?;
 
     println!("Game folder: {}", game.root().display());
@@ -201,15 +233,22 @@ fn doctor(game_dir: Option<&std::ffi::OsStr>) -> Result<(), String> {
     let installation = installation(&game)?;
     match installation.patch_status() {
         Ok(status) => {
+            diag::info(
+                "doctor",
+                "status",
+                &format!("{} ({} files)", status.summary(), status.files),
+            );
             println!("Translation status: {}", status.summary());
             if let Some(problem) = &status.problem {
                 println!("  {problem}");
             }
         }
         Err(error) => {
+            diag::warn("doctor", "status", &error.to_string());
             return Err(format!("the patch status could not be checked: {error}"));
         }
     }
+    diag::info("doctor", "done", "the installation is ready");
     println!("Ready.");
     Ok(())
 }

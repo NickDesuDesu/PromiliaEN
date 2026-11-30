@@ -22,6 +22,7 @@ use crate::bundle::BundleError;
 use crate::catalog::{Row, RowKind, is_translated, source_hash};
 use crate::codec::{Codec, CodecError, WRAPPED_HEADER_SIZE};
 use crate::config::GAME_DATA_DIR;
+use crate::diag;
 use crate::package::{Manifest, Package, PackageError};
 use crate::pool::{Pool, PoolError};
 use crate::static_ui::{self, StaticUiError};
@@ -98,16 +99,31 @@ pub fn build(
     }
 
     if !table_rows.is_empty() {
+        diag::info(
+            "apply",
+            "stage",
+            &format!("{} translated table rows", table_rows.len()),
+        );
         let (pool_plan, table_plan, cells) = build_gameplay(game_root, &data_dir, &table_rows)?;
         files.extend(pool_plan);
         files.extend(table_plan);
         stats.table = cells;
     }
     if !startup_rows.is_empty() {
+        diag::info(
+            "apply",
+            "stage",
+            &format!("{} translated startup strings", startup_rows.len()),
+        );
         files.push(build_startup(&data_dir, &startup_rows)?);
         stats.startup = startup_rows.iter().filter(|row| translated(row)).count();
     }
     if static_rows.iter().any(|row| translated(row)) {
+        diag::info(
+            "apply",
+            "stage",
+            &format!("{} translated static UI rows", static_rows.len()),
+        );
         let key = key.ok_or(ApplyError::StaticKeyRequired)?;
         let staging_root = build_dir.join(GAME_DATA_DIR);
         let staged =
@@ -668,6 +684,15 @@ pub fn install(
         .map(|file| game_root.join(&file.relative))
         .collect::<Vec<_>>();
     let mut backup = Backup::create(backup_dir, &targets).map_err(ApplyError::Backup)?;
+    diag::info(
+        "backup",
+        "create",
+        &format!(
+            "{} original files in {}",
+            targets.len(),
+            backup_dir.display()
+        ),
+    );
     for (file, target) in build.files.iter().zip(&targets) {
         backup
             .record_installed_hash(target, &format!("{:x}", Sha256::digest(&file.bytes)))
@@ -676,6 +701,11 @@ pub fn install(
     let mut written = 0;
     for (index, file) in build.files.iter().enumerate() {
         if limit.is_some_and(|limit| index >= limit) {
+            diag::warn(
+                "apply",
+                "install",
+                &format!("stopped after {written} files (interrupted install)"),
+            );
             return Ok(InstallReport {
                 files: written,
                 partial: true,
@@ -701,6 +731,11 @@ pub fn install(
                 detail: format!("{} did not install intact", target.display()),
             });
         }
+        diag::info(
+            "apply",
+            "install",
+            &format!("wrote {} ({} bytes)", target.display(), file.bytes.len()),
+        );
         written += 1;
     }
     Ok(InstallReport {

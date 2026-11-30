@@ -19,6 +19,7 @@ use std::fmt;
 use unicode_script::{Script, UnicodeScript};
 
 use crate::catalog::{Row, RowKind};
+use crate::diag;
 use crate::pool::{Pool, PoolError};
 use crate::tables::{LanguageTables, Table, TableEntry, TableError};
 
@@ -71,7 +72,18 @@ pub fn extract_rows(
 pub fn table_rows(tables: &LanguageTables<'_>, pool: &Pool<'_>) -> Result<Vec<Row>, ExtractError> {
     let language = tables.japanese().map_err(ExtractError::Table)?;
     let mut rows = Vec::new();
-    for entry in language.tables() {
+    let total = language.tables().len();
+    for (index, entry) in language.tables().iter().enumerate() {
+        if index > 0 && index % 200 == 0 {
+            diag::info(
+                "extract",
+                "tables",
+                &format!(
+                    "{index}/{total} Japanese tables, {} rows so far",
+                    rows.len()
+                ),
+            );
+        }
         let table = tables
             .table_at(entry.offset())
             .map_err(ExtractError::Table)?;
@@ -111,7 +123,18 @@ pub fn shared_rows(
 ) -> Result<(Vec<Row>, usize), ExtractError> {
     let mut rows = Vec::new();
     let mut skipped = 0;
-    for entry in tables.base() {
+    let total = tables.base().len();
+    for (index, entry) in tables.base().iter().enumerate() {
+        if index > 0 && index % 200 == 0 {
+            diag::info(
+                "extract",
+                "shared",
+                &format!(
+                    "{index}/{total} base tables, {} shared rows so far",
+                    rows.len()
+                ),
+            );
+        }
         let layout = match shared_layout(tables, entry) {
             Ok(layout) => layout,
             Err(_) => {
