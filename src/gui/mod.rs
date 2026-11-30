@@ -7,6 +7,7 @@
 pub mod icon;
 pub mod layout;
 pub mod settings;
+pub mod status;
 pub mod validate;
 
 #[cfg(windows)]

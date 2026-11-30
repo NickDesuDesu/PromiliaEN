@@ -24,6 +24,7 @@ use promiliaen::ops::Store;
 const ID_STATUS: i32 = 201;
 const ID_INSTALL: i32 = 132;
 const ID_RESTORE: i32 = 133;
+const ID_TRANSLATION_STATUS: i32 = 134;
 
 fn snapshot(root: &Path) -> HashMap<PathBuf, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, files: &mut HashMap<PathBuf, Vec<u8>>) {
@@ -110,6 +111,9 @@ fn an_empty_record_is_cleared_by_install_and_the_originals_return() {
     let mut session = ui::launch(&settings_path, Some(&state), None);
     let window = ui::wait_for_window(session.id(), Duration::from_secs(15))
         .expect("the GUI did not open a window");
+    ui::wait_until("the empty-record status", Duration::from_secs(30), || {
+        control_text(window, ID_TRANSLATION_STATUS).contains("empty record")
+    });
     assert!(
         enabled(window, ID_INSTALL),
         "Install is offered despite the old record"
@@ -119,9 +123,9 @@ fn an_empty_record_is_cleared_by_install_and_the_originals_return() {
         "an empty record has nothing to restore"
     );
     assert!(
-        control_text(window, ID_STATUS).contains("empty backup record"),
+        control_text(window, ID_TRANSLATION_STATUS).contains("No PromiliaEN patch recorded"),
         "the window explains the record: {}",
-        control_text(window, ID_STATUS)
+        control_text(window, ID_TRANSLATION_STATUS)
     );
     ui::close_and_wait(&mut session, window);
 
@@ -135,6 +139,8 @@ fn an_empty_record_is_cleared_by_install_and_the_originals_return() {
         Duration::from_secs(120),
         || {
             control_text(window, ID_STATUS).contains("cleared")
+                && control_text(window, ID_TRANSLATION_STATUS).contains("Already patched")
+                && enabled(window, ID_RESTORE)
                 && manifest_text(&state, &game).is_some_and(|text| text.contains(".original"))
         },
     );
@@ -148,6 +154,11 @@ fn an_empty_record_is_cleared_by_install_and_the_originals_return() {
     ui::wait_until("the restore to finish", Duration::from_secs(120), || {
         snapshot(&game) == original && !backup_dir(&state, &game).exists()
     });
+    ui::wait_until(
+        "the restored status to appear",
+        Duration::from_secs(30),
+        || control_text(window, ID_TRANSLATION_STATUS).contains("No PromiliaEN patch recorded"),
+    );
     assert_eq!(snapshot(&game), original, "every original byte returned");
     ui::close_and_wait(&mut session, window);
 }

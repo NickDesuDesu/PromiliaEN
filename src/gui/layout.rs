@@ -92,6 +92,8 @@ pub struct Layout {
     pub update: Rect,
     /// "Step 3 — Install Translation" (T-020).
     pub install_heading: Rect,
+    /// Persistent patch state for the selected installation (T-028).
+    pub translation_status: Rect,
     /// Install readiness message (T-020).
     pub install_note: Rect,
     /// "Install Translation" (T-020).
@@ -120,11 +122,12 @@ impl Layout {
             catalog_note: r(16, 136, 528, 28),
             extract: r(16, 168, 120, 26),
             update: r(144, 168, 120, 26),
-            install_heading: r(16, 198, 528, 18),
-            install_note: r(16, 220, 528, 28),
-            install: r(16, 254, 120, 26),
-            restore: r(144, 254, 140, 26),
-            status: r(16, 286, 528, 84),
+            install_heading: r(16, 196, 528, 18),
+            translation_status: r(16, 218, 528, 30),
+            install_note: r(16, 252, 528, 22),
+            install: r(16, 278, 120, 26),
+            restore: r(144, 278, 140, 26),
+            status: r(16, 308, 528, 70),
             launch: r(16, 384, 528, 32),
         }
     }
@@ -154,7 +157,7 @@ impl Layout {
 
     /// Every positioned rectangle, for overlap and bounds checks.
     #[allow(dead_code)]
-    pub fn all(self) -> [(&'static str, Rect); 16] {
+    pub fn all(self) -> [(&'static str, Rect); 17] {
         [
             ("game heading", self.game_heading),
             ("game path", self.game_path),
@@ -167,6 +170,7 @@ impl Layout {
             ("extract", self.extract),
             ("update", self.update),
             ("install heading", self.install_heading),
+            ("translation status", self.translation_status),
             ("install note", self.install_note),
             ("install", self.install),
             ("restore", self.restore),

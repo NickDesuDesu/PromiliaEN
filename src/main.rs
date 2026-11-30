@@ -198,6 +198,18 @@ fn doctor(game_dir: Option<&std::ffi::OsStr>) -> Result<(), String> {
     }
     check_install(&game)?;
     println!("Data folder: {}", game.data_dir().display());
+    let installation = installation(&game)?;
+    match installation.patch_status() {
+        Ok(status) => {
+            println!("Translation status: {}", status.summary());
+            if let Some(problem) = &status.problem {
+                println!("  {problem}");
+            }
+        }
+        Err(error) => {
+            return Err(format!("the patch status could not be checked: {error}"));
+        }
+    }
     println!("Ready.");
     Ok(())
 }

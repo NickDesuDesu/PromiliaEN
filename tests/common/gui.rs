@@ -56,6 +56,17 @@ pub fn launch_env(
     save_dir: Option<&Path>,
     extra: &[(&str, &Path)],
 ) -> Session {
+    launch_with_vars(settings_path, state_dir, save_dir, extra, &[])
+}
+
+/// Start the GUI with path and plain-text environment overrides.
+pub fn launch_with_vars(
+    settings_path: &Path,
+    state_dir: Option<&Path>,
+    save_dir: Option<&Path>,
+    paths: &[(&str, &Path)],
+    vars: &[(&str, &str)],
+) -> Session {
     let mut command = Command::new(env!("CARGO_BIN_EXE_PromiliaEN-GUI"));
     command
         .env("PROMILIAEN_SETTINGS_PATH", settings_path)
@@ -68,7 +79,10 @@ pub fn launch_env(
     if let Some(save) = save_dir {
         command.env("PROMILIAEN_GUI_SAVE_DIR", save);
     }
-    for (name, value) in extra {
+    for (name, value) in paths {
+        command.env(name, value);
+    }
+    for (name, value) in vars {
         command.env(name, value);
     }
     Session {

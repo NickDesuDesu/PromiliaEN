@@ -71,8 +71,49 @@ pub const NO_TRANSLATIONS: &str = "0 translated rows. Add a translation or selec
 const INSTALL_READY: &str = "Close the game and launcher before installing.";
 const INSTALL_NEEDS_GAME: &str = "Choose a valid game folder first.";
 const INSTALL_NEEDS_CATALOG: &str = "Choose a valid translation CSV first.";
-const INSTALL_BACKED_UP: &str =
-    "Original files are backed up. Restore them before installing again.";
+const INSTALL_CHECKING: &str = "Checking whether the game is already patched...";
+const INSTALL_ALREADY: &str =
+    "The game is already patched. Restore the original files to install again.";
+const INSTALL_INTERRUPTED: &str =
+    "An earlier install is incomplete. Restore the original files before installing again.";
+const INSTALL_ATTENTION: &str =
+    "The patch record needs attention. See the translation status below.";
+
+/// The patch state the window knows about, in display-independent form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchReadiness {
+    /// A status check is running; Install stays off until it finishes.
+    Checking,
+    /// No PromiliaEN patch record.
+    NoRecord,
+    /// A clean zero-file record from an older release.
+    EmptyRecord,
+    /// A verified installed patch.
+    Installed,
+    /// An earlier install stopped partway but every file verifies.
+    Interrupted,
+    /// A recorded file changed outside PromiliaEN.
+    Changed,
+    /// The record or a backup copy could not be verified.
+    Unresolved,
+}
+
+impl PatchReadiness {
+    /// Whether this state allows a first install (subject to the CSV checks).
+    pub fn permits_install(self) -> bool {
+        matches!(self, Self::NoRecord | Self::EmptyRecord)
+    }
+
+    /// Whether Restore can run without failing its preflight.
+    pub fn restorable(self) -> bool {
+        matches!(self, Self::Installed | Self::Interrupted)
+    }
+
+    /// Whether the status line should be shown as a problem.
+    pub fn needs_attention(self) -> bool {
+        matches!(self, Self::Changed | Self::Unresolved)
+    }
+}
 
 /// Which actions the current selections allow, and why Install is blocked.
 ///
@@ -100,7 +141,7 @@ impl Readiness {
     pub fn compute(
         game: Option<&GameFolder>,
         catalog: Option<&CatalogFile>,
-        backup: bool,
+        patch: PatchReadiness,
         busy: bool,
     ) -> Self {
         let has_game = game.is_some();
@@ -110,10 +151,17 @@ impl Readiness {
             (false, INSTALL_NEEDS_GAME)
         } else if !has_catalog {
             (false, INSTALL_NEEDS_CATALOG)
+        } else if patch == PatchReadiness::Checking {
+            (false, INSTALL_CHECKING)
         } else if !translated {
             (false, NO_TRANSLATIONS)
-        } else if backup {
-            (false, INSTALL_BACKED_UP)
+        } else if !patch.permits_install() {
+            let note = match patch {
+                PatchReadiness::Installed => INSTALL_ALREADY,
+                PatchReadiness::Interrupted => INSTALL_INTERRUPTED,
+                _ => INSTALL_ATTENTION,
+            };
+            (false, note)
         } else {
             (true, INSTALL_READY)
         };
@@ -121,7 +169,7 @@ impl Readiness {
             extract: !busy && has_game,
             update: !busy && has_game && has_catalog,
             install: !busy && install_ready,
-            restore: !busy && has_game && backup,
+            restore: !busy && patch.restorable(),
             launch: !busy && game.is_some_and(|game| game.executable_found),
             install_note,
         }
@@ -337,7 +385,8 @@ mod tests {
         let game = game(true);
         let catalog = catalog(0);
 
-        let readiness = Readiness::compute(Some(&game), Some(&catalog), false, false);
+        let readiness =
+            Readiness::compute(Some(&game), Some(&catalog), PatchReadiness::NoRecord, false);
 
         assert!(!readiness.install, "nothing to translate");
         assert_eq!(readiness.install_note, NO_TRANSLATIONS);
@@ -374,44 +423,119 @@ mod tests {
 
         assert_eq!(selected.rows, 3);
         assert_eq!(selected.translated, 0);
-        let readiness = Readiness::compute(Some(&game(true)), Some(&selected), false, false);
+        let readiness = Readiness::compute(
+            Some(&game(true)),
+            Some(&selected),
+            PatchReadiness::NoRecord,
+            false,
+        );
         assert!(!readiness.install);
         assert_eq!(readiness.install_note, NO_TRANSLATIONS);
     }
 
     #[test]
     fn a_translated_catalog_allows_install() {
-        let readiness = Readiness::compute(Some(&game(true)), Some(&catalog(1)), false, false);
+        let readiness = Readiness::compute(
+            Some(&game(true)),
+            Some(&catalog(1)),
+            PatchReadiness::NoRecord,
+            false,
+        );
 
         assert!(readiness.install);
         assert_eq!(readiness.install_note, INSTALL_READY);
     }
 
     #[test]
-    fn a_backup_keeps_restore_available_and_blocks_repeat_install() {
-        let readiness = Readiness::compute(Some(&game(false)), Some(&catalog(3)), true, false);
+    fn an_empty_record_still_allows_install() {
+        let readiness = Readiness::compute(
+            Some(&game(true)),
+            Some(&catalog(2)),
+            PatchReadiness::EmptyRecord,
+            false,
+        );
+
+        assert!(readiness.install, "apply can clear the empty record");
+        assert!(!readiness.restore, "an empty record has nothing to restore");
+        assert_eq!(readiness.install_note, INSTALL_READY);
+    }
+
+    #[test]
+    fn an_installed_patch_blocks_install_and_keeps_restore() {
+        let readiness = Readiness::compute(
+            Some(&game(false)),
+            Some(&catalog(3)),
+            PatchReadiness::Installed,
+            false,
+        );
 
         assert!(!readiness.install);
-        assert_eq!(readiness.install_note, INSTALL_BACKED_UP);
+        assert_eq!(readiness.install_note, INSTALL_ALREADY);
         assert!(readiness.restore, "restore needs the backup, not the CSV");
         assert!(!readiness.launch, "launch needs the executable");
     }
 
     #[test]
+    fn an_interrupted_install_keeps_restore_and_blocks_install() {
+        let readiness = Readiness::compute(
+            Some(&game(true)),
+            Some(&catalog(3)),
+            PatchReadiness::Interrupted,
+            false,
+        );
+
+        assert!(!readiness.install);
+        assert_eq!(readiness.install_note, INSTALL_INTERRUPTED);
+        assert!(readiness.restore);
+    }
+
+    #[test]
+    fn unresolved_records_block_both_install_and_restore() {
+        for patch in [PatchReadiness::Changed, PatchReadiness::Unresolved] {
+            let readiness = Readiness::compute(Some(&game(true)), Some(&catalog(3)), patch, false);
+
+            assert!(!readiness.install, "{patch:?}");
+            assert!(!readiness.restore, "{patch:?}");
+            assert_eq!(readiness.install_note, INSTALL_ATTENTION);
+        }
+    }
+
+    #[test]
+    fn a_running_status_check_keeps_install_off() {
+        let readiness = Readiness::compute(
+            Some(&game(true)),
+            Some(&catalog(3)),
+            PatchReadiness::Checking,
+            false,
+        );
+
+        assert!(!readiness.install, "the check must finish first");
+        assert!(!readiness.restore);
+        assert_eq!(readiness.install_note, INSTALL_CHECKING);
+    }
+
+    #[test]
     fn missing_selections_explain_which_step_is_incomplete() {
         assert_eq!(
-            Readiness::compute(None, Some(&catalog(1)), false, false).install_note,
+            Readiness::compute(None, Some(&catalog(1)), PatchReadiness::NoRecord, false)
+                .install_note,
             INSTALL_NEEDS_GAME
         );
         assert_eq!(
-            Readiness::compute(Some(&game(true)), None, false, false).install_note,
+            Readiness::compute(Some(&game(true)), None, PatchReadiness::NoRecord, false)
+                .install_note,
             INSTALL_NEEDS_CATALOG
         );
     }
 
     #[test]
     fn a_running_task_disables_every_action() {
-        let readiness = Readiness::compute(Some(&game(true)), Some(&catalog(1)), false, true);
+        let readiness = Readiness::compute(
+            Some(&game(true)),
+            Some(&catalog(1)),
+            PatchReadiness::Installed,
+            true,
+        );
 
         assert!(!readiness.extract);
         assert!(!readiness.update);

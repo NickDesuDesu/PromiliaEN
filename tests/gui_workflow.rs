@@ -352,9 +352,13 @@ fn the_numbered_steps_extract_update_install_and_restore() {
 
     ui::click(ui::control(window, ID_INSTALL).expect("install button"));
     ui::wait_until(
-        "the installation to finish",
+        "the installation and its status check to finish",
         Duration::from_secs(120),
-        || status(window).contains("Installed") && backup_manifest(&state).is_some(),
+        || {
+            status(window).contains("Installed")
+                && backup_manifest(&state).is_some()
+                && enabled(window, ID_RESTORE)
+        },
     );
     assert!(status(window).contains("Installed"), "{}", status(window));
     assert_ne!(snapshot(&game_root), original, "the game was patched");
@@ -387,6 +391,9 @@ fn the_numbered_steps_extract_update_install_and_restore() {
         control_text(window, ID_CATALOG_PATH),
         updated.display().to_string()
     );
+    ui::wait_until("the reopened status check", Duration::from_secs(30), || {
+        enabled(window, ID_RESTORE)
+    });
     assert!(
         !enabled(window, ID_INSTALL),
         "install still waits for a restore"
@@ -442,6 +449,9 @@ fn the_numbered_steps_extract_update_install_and_restore() {
     let mut session = ui::launch(&settings_path, Some(&state), None);
     let window =
         ui::wait_for_window(session.id(), Duration::from_secs(15)).expect("the GUI did not reopen");
+    ui::wait_until("the reopened status check", Duration::from_secs(30), || {
+        enabled(window, ID_RESTORE)
+    });
     assert!(
         status(window).contains("does not exist") || !enabled(window, ID_INSTALL),
         "the missing CSV is reported: {}",

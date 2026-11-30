@@ -15,7 +15,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::{error, fmt};
 
@@ -119,6 +119,107 @@ pub enum BackupState {
     /// A valid zero-file manifest, which older releases wrote when an apply
     /// had nothing to translate. Applying may retire it; it cannot be restored.
     EmptyRecord { directory: PathBuf },
+}
+
+/// What a patch check found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchKind {
+    /// No PromiliaEN record; another tool's patch cannot be identified.
+    NoRecord,
+    /// A zero-file record from an older release, recoverable by apply.
+    EmptyRecord,
+    /// Every recorded file matches its installed hash.
+    Installed,
+    /// A recorded backup exists but not every file holds its installed bytes.
+    Interrupted,
+    /// A recorded file matches neither its original nor its installed bytes.
+    Changed,
+    /// The record or a backup copy could not be verified.
+    Unresolved,
+}
+
+/// The result of checking an installation for a PromiliaEN patch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchStatus {
+    /// What the recorded destinations show.
+    pub kind: PatchKind,
+    /// Files recorded in the backup.
+    pub files: usize,
+    /// Files whose current bytes match their installed hash.
+    pub installed: usize,
+    /// Backup directory, when a record exists.
+    pub backup: Option<PathBuf>,
+    /// The specific verification problem, when one was found.
+    pub problem: Option<String>,
+    /// Whether restore can run without failing its preflight.
+    pub restorable: bool,
+}
+
+impl PatchStatus {
+    fn no_record() -> Self {
+        Self {
+            kind: PatchKind::NoRecord,
+            files: 0,
+            installed: 0,
+            backup: None,
+            problem: None,
+            restorable: false,
+        }
+    }
+
+    fn empty_record(directory: PathBuf) -> Self {
+        Self {
+            kind: PatchKind::EmptyRecord,
+            files: 0,
+            installed: 0,
+            backup: Some(directory),
+            problem: None,
+            restorable: false,
+        }
+    }
+
+    /// One line for the window and `doctor`.
+    pub fn summary(&self) -> String {
+        match self.kind {
+            PatchKind::NoRecord => "No PromiliaEN patch recorded".to_owned(),
+            PatchKind::EmptyRecord => {
+                "No PromiliaEN patch recorded (an empty record from an earlier version will be \
+                 cleared when you install)"
+                    .to_owned()
+            }
+            PatchKind::Installed => format!(
+                "Already patched ({} file{} verified)",
+                self.files,
+                if self.files == 1 { "" } else { "s" }
+            ),
+            PatchKind::Interrupted => format!(
+                "Install interrupted ({} of {} files installed)",
+                self.installed, self.files
+            ),
+            PatchKind::Changed => "A recorded file changed outside PromiliaEN".to_owned(),
+            PatchKind::Unresolved => "The patch record needs attention".to_owned(),
+        }
+    }
+
+    /// Why apply is blocked, or an empty string when it is not.
+    pub fn install_block(&self) -> String {
+        match self.kind {
+            PatchKind::Installed => {
+                "the game is already patched; restore the original files before installing again."
+                    .to_owned()
+            }
+            PatchKind::Interrupted => format!(
+                "an earlier install stopped after {} of {} files; restore the original files \
+                 before installing again.",
+                self.installed, self.files
+            ),
+            PatchKind::Changed | PatchKind::Unresolved => self
+                .problem
+                .clone()
+                .unwrap_or_else(|| "the patch record could not be verified.".to_owned()),
+            PatchKind::NoRecord | PatchKind::EmptyRecord => String::new(),
+        }
+    }
 }
 
 /// A backup that can be restored, and whether it lives at the old location.
@@ -386,6 +487,78 @@ impl Installation {
         })
     }
 
+    /// Check whether this installation carries a PromiliaEN patch.
+    ///
+    /// Every recorded destination and every backup copy is hashed, so a caller
+    /// can trust the result. The window runs this in the background; apply
+    /// runs it under the exclusive lock immediately before writing.
+    pub fn patch_status(&self) -> Result<PatchStatus, OpsError> {
+        match self.backup_state()? {
+            BackupState::None => Ok(PatchStatus::no_record()),
+            BackupState::EmptyRecord { directory } => Ok(PatchStatus::empty_record(directory)),
+            BackupState::Recoverable(location) => {
+                let backup = Backup::open(location.directory()).map_err(OpsError::Backup)?;
+                let files = backup.files().len();
+                let mut installed = 0;
+                let mut changed = None;
+                let mut copy_problem = None;
+                for entry in backup.files() {
+                    let destination = Path::new(&entry.path);
+                    match sha256_file(destination) {
+                        Ok(hash) => {
+                            if entry.installed_sha256.as_deref() == Some(hash.as_str()) {
+                                installed += 1;
+                            } else if hash != entry.sha256 {
+                                changed.get_or_insert_with(|| {
+                                    format!(
+                                        "{} does not match its original or installed hash",
+                                        destination.display()
+                                    )
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            changed.get_or_insert_with(|| {
+                                format!("{} could not be read: {error}", destination.display())
+                            });
+                        }
+                    }
+                    let copy = location.directory().join(&entry.backup);
+                    match sha256_file(&copy) {
+                        Ok(hash) if hash == entry.sha256 => {}
+                        Ok(_) => {
+                            copy_problem.get_or_insert_with(|| {
+                                format!("{} does not match its recorded hash", copy.display())
+                            });
+                        }
+                        Err(error) => {
+                            copy_problem.get_or_insert_with(|| {
+                                format!("{} could not be read: {error}", copy.display())
+                            });
+                        }
+                    }
+                }
+                let (kind, problem, restorable) = if let Some(problem) = changed {
+                    (PatchKind::Changed, Some(problem), false)
+                } else if let Some(problem) = copy_problem {
+                    (PatchKind::Unresolved, Some(problem), false)
+                } else if installed == files {
+                    (PatchKind::Installed, None, true)
+                } else {
+                    (PatchKind::Interrupted, None, true)
+                };
+                Ok(PatchStatus {
+                    kind,
+                    files,
+                    installed,
+                    backup: Some(location.directory().to_path_buf()),
+                    problem,
+                    restorable,
+                })
+            }
+        }
+    }
+
     fn legacy_candidates(&self) -> Vec<PathBuf> {
         let mut candidates = Vec::new();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -447,11 +620,14 @@ impl Installation {
     ) -> Result<ApplyReport, OpsError> {
         let _lock = self.lock_exclusive()?;
         self.verify()?;
-        let backup_state = self.backup_state()?;
-        if let BackupState::Recoverable(existing) = &backup_state {
-            return Err(OpsError::BackupExists {
-                path: existing.directory.join(MANIFEST),
-            });
+        let patch = self.patch_status()?;
+        match patch.kind {
+            PatchKind::NoRecord | PatchKind::EmptyRecord => {}
+            _ => {
+                return Err(OpsError::InstallBlocked {
+                    detail: patch.install_block(),
+                });
+            }
         }
         let bytes = fs::read(catalog_path).map_err(|source| OpsError::Io {
             path: catalog_path.to_path_buf(),
@@ -466,13 +642,10 @@ impl Installation {
                 path: catalog_path.to_path_buf(),
             });
         }
-        let recovered_empty = match backup_state {
-            BackupState::EmptyRecord { .. } => {
-                self.retire_empty_record()?;
-                true
-            }
-            _ => false,
-        };
+        let recovered_empty = patch.kind == PatchKind::EmptyRecord;
+        if recovered_empty {
+            self.retire_empty_record()?;
+        }
         if self.build.exists() {
             fs::remove_dir_all(&self.build).map_err(|source| OpsError::Io {
                 path: self.build.clone(),
@@ -547,6 +720,21 @@ impl Installation {
         }
         Ok(())
     }
+}
+
+/// SHA-256 of a file, streamed so a large pack does not need to fit in memory.
+fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn write_new_file(output: &Path, bytes: &[u8]) -> Result<(), OpsError> {
@@ -657,6 +845,8 @@ pub enum OpsError {
     EmptyBackupContent { directory: PathBuf, detail: String },
     /// A backup already exists and must be restored before another apply.
     BackupExists { path: PathBuf },
+    /// An existing patch or its recovery state blocks a new install.
+    InstallBlocked { detail: String },
     /// The catalog has no translated rows, so there is nothing to install.
     NoTranslations { path: PathBuf },
     /// No backup was found for this installation.
@@ -721,6 +911,9 @@ impl fmt::Display for OpsError {
                 "a backup already exists in {}. Run restore before applying another patch.",
                 path.parent().unwrap_or(Path::new("")).display()
             ),
+            Self::InstallBlocked { detail } => {
+                write!(formatter, "a backup already exists. {detail}")
+            }
             Self::NoTranslations { path } => write!(
                 formatter,
                 "{} has 0 translated rows. Add a translation or select another CSV.",
@@ -779,6 +972,141 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn digest(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    /// A game with two data files and a backup that records patched bytes for
+    /// every file that was written.
+    fn patched_game(
+        temp: &TempDir,
+        patched: &[bool],
+    ) -> (Installation, Vec<PathBuf>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let game = temp.path().join("Game");
+        let data = game.join(GAME_DATA_DIR);
+        fs::create_dir_all(&data).expect("create data folder");
+        let originals = vec![b"original one".to_vec(), b"original two!".to_vec()];
+        let patches = vec![b"patched one".to_vec(), b"patched two!".to_vec()];
+        let files = vec![data.join("one.bin"), data.join("two.bin")];
+        for (path, bytes) in files.iter().zip(&originals) {
+            fs::write(path, bytes).expect("write original");
+        }
+        let installation = Store::with_base(temp.path().join("state")).installation(&game);
+        let mut backup = Backup::create(installation.backup_dir(), &files).expect("create backup");
+        for (index, ((path, patch), written)) in
+            files.iter().zip(&patches).zip(patched.iter()).enumerate()
+        {
+            backup
+                .record_installed_hash(path, &digest(patch))
+                .unwrap_or_else(|error| panic!("record file {index}: {error}"));
+            if *written {
+                fs::write(path, patch).expect("write patched file");
+            }
+        }
+        (installation, files, originals, patches)
+    }
+
+    #[test]
+    fn a_missing_record_is_reported() {
+        let temp = TempDir::new().expect("temp directory");
+        let installation =
+            Store::with_base(temp.path().join("state")).installation(&temp.path().join("Game"));
+
+        let status = installation.patch_status().expect("check");
+
+        assert_eq!(status.kind, PatchKind::NoRecord);
+        assert_eq!(status.files, 0);
+        assert!(!status.restorable);
+        assert_eq!(status.summary(), "No PromiliaEN patch recorded");
+    }
+
+    #[test]
+    fn a_fully_written_patch_is_installed_and_restorable() {
+        let temp = TempDir::new().expect("temp directory");
+        let (installation, _, _, _) = patched_game(&temp, &[true, true]);
+
+        let status = installation.patch_status().expect("check");
+
+        assert_eq!(status.kind, PatchKind::Installed);
+        assert_eq!((status.files, status.installed), (2, 2));
+        assert!(status.restorable);
+        assert!(status.summary().contains("Already patched"));
+        assert_eq!(
+            status.install_block(),
+            "the game is already patched; restore the original files before installing again."
+        );
+    }
+
+    #[test]
+    fn a_partly_written_patch_is_interrupted_and_restorable() {
+        let temp = TempDir::new().expect("temp directory");
+        let (installation, _, _, _) = patched_game(&temp, &[true, false]);
+
+        let status = installation.patch_status().expect("check");
+
+        assert_eq!(status.kind, PatchKind::Interrupted);
+        assert_eq!((status.files, status.installed), (2, 1));
+        assert!(status.restorable);
+        assert!(status.summary().contains("Install interrupted"));
+    }
+
+    #[test]
+    fn a_file_changed_after_install_is_reported_and_blocks_restore() {
+        let temp = TempDir::new().expect("temp directory");
+        let (installation, files, _, _) = patched_game(&temp, &[true, true]);
+        fs::write(&files[1], b"changed by another tool").expect("change a file");
+
+        let status = installation.patch_status().expect("check");
+
+        assert_eq!(status.kind, PatchKind::Changed);
+        assert!(!status.restorable);
+        let problem = status.problem.clone().expect("problem names the file");
+        assert!(problem.contains("two.bin"), "{problem}");
+        assert!(status.install_block().contains("two.bin"));
+    }
+
+    #[test]
+    fn a_damaged_backup_copy_is_reported_and_blocks_restore() {
+        let temp = TempDir::new().expect("temp directory");
+        let (installation, _, _, _) = patched_game(&temp, &[true, true]);
+        fs::write(installation.backup_dir().join("0001.original"), b"damaged")
+            .expect("damage a backup copy");
+
+        let status = installation.patch_status().expect("check");
+
+        assert_eq!(status.kind, PatchKind::Unresolved);
+        assert!(!status.restorable);
+        assert!(
+            status
+                .problem
+                .as_deref()
+                .is_some_and(|problem| problem.contains("0001.original")),
+            "{:?}",
+            status.problem
+        );
+    }
+
+    #[test]
+    fn a_confirmed_empty_record_is_reported_but_not_restorable() {
+        let temp = TempDir::new().expect("temp directory");
+        let game = temp.path().join("Game");
+        fs::create_dir_all(game.join(GAME_DATA_DIR)).expect("create data folder");
+        let installation = Store::with_base(temp.path().join("state")).installation(&game);
+        fs::create_dir_all(installation.backup_dir()).expect("create backup folder");
+        fs::write(
+            installation.backup_dir().join("manifest.json"),
+            br#"{"version":1,"files":[]}"#,
+        )
+        .expect("write empty manifest");
+
+        let status = installation.patch_status().expect("check");
+
+        assert_eq!(status.kind, PatchKind::EmptyRecord);
+        assert!(!status.restorable);
+        assert!(status.summary().contains("No PromiliaEN patch recorded"));
+    }
 
     #[test]
     fn state_is_keyed_by_installation_not_working_directory() {

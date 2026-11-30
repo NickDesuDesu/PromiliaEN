@@ -16,6 +16,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -58,8 +59,9 @@ use crate::config::ProcessEnvironment;
 use crate::gui::icon;
 use crate::gui::layout::{CLIENT_HEIGHT, CLIENT_WIDTH, Layout};
 use crate::gui::settings::{self, Settings};
-use crate::gui::validate::{self, CatalogFile, GameFolder, Problem};
-use crate::ops::{BackupLocation, BackupState, Store};
+use crate::gui::status::PatchWatcher;
+use crate::gui::validate::{self, CatalogFile, GameFolder, PatchReadiness, Problem};
+use crate::ops::{PatchStatus, Store};
 use crate::unitycn::{self, KeyError};
 
 const WINDOW_CLASS: &str = "PromiliaEN.MainWindow";
@@ -82,9 +84,11 @@ const ID_INSTALL_HEADING: i32 = 130;
 const ID_INSTALL_NOTE: i32 = 131;
 const ID_INSTALL: i32 = 132;
 const ID_RESTORE: i32 = 133;
+const ID_TRANSLATION_STATUS: i32 = 134;
 const ID_LAUNCH: i32 = 141;
 const ID_STATUS: i32 = 201;
 const WM_APP_TASK_DONE: u32 = 0x8000 + 1;
+const WM_APP_CHECK_DONE: u32 = 0x8000 + 2;
 
 const NOTE_COLOR: u32 = 164; // RGB(164, 0, 0), dark red.
 
@@ -161,11 +165,10 @@ struct App {
     catalog_problem: Option<Problem>,
     settings_warning: Option<String>,
     save_problem: Option<String>,
-    backup: Option<BackupLocation>,
-    empty_record: bool,
-    readiness_problem: Option<String>,
+    patch: PatchWatcher,
     busy: Option<&'static str>,
     pending: Option<Arc<Mutex<Option<TaskOutcome>>>>,
+    pending_check: Option<Arc<Mutex<Option<(u64, Result<PatchStatus, String>)>>>>,
     last_message: Option<String>,
     status: String,
 }
@@ -224,6 +227,7 @@ struct Controls {
     install_note: HWND,
     install: HWND,
     restore: HWND,
+    translation_status: HWND,
     launch: HWND,
     status: HWND,
 }
@@ -251,11 +255,10 @@ impl App {
             catalog_problem: None,
             settings_warning: loaded.warning,
             save_problem: None,
-            backup: None,
-            empty_record: false,
-            readiness_problem: None,
+            patch: PatchWatcher::default(),
             busy: None,
             pending: None,
+            pending_check: None,
             last_message: None,
             status: String::new(),
         };
@@ -465,6 +468,15 @@ impl App {
                 static_style(),
                 layout.install_note,
             );
+            self.controls.translation_status = create_control(
+                parent,
+                instance,
+                ID_TRANSLATION_STATUS,
+                "STATIC",
+                "",
+                static_style(),
+                layout.translation_status,
+            );
             self.controls.install = create_control(
                 parent,
                 instance,
@@ -505,6 +517,7 @@ impl App {
             self.apply_fonts();
             self.refresh_controls();
         }
+        self.start_patch_check();
     }
 
     /// Put the controls in reading order from top to bottom in the Z order.
@@ -518,6 +531,7 @@ impl App {
             self.controls.restore,
             self.controls.install,
             self.controls.install_note,
+            self.controls.translation_status,
             self.controls.install_heading,
             self.controls.update,
             self.controls.extract,
@@ -561,6 +575,7 @@ impl App {
             (self.controls.extract, self.body_font),
             (self.controls.update, self.body_font),
             (self.controls.install_heading, self.heading_font),
+            (self.controls.translation_status, self.body_font),
             (self.controls.install_note, self.body_font),
             (self.controls.install, self.body_font),
             (self.controls.restore, self.body_font),
@@ -594,30 +609,50 @@ impl App {
                 Err(problem) => self.catalog_problem = Some(problem),
             }
         }
-        self.refresh_readiness();
     }
 
-    /// Look for a backup that belongs to the selected installation.
-    fn refresh_readiness(&mut self) {
-        self.backup = None;
-        self.empty_record = false;
-        self.readiness_problem = None;
-        let Some(game) = &self.game else {
-            return;
-        };
-        let store = match Store::from_environment(&ProcessEnvironment) {
-            Ok(store) => store,
-            Err(error) => {
-                self.readiness_problem = Some(error.to_string());
-                return;
+    /// Text of the persistent Step 3 translation status.
+    fn translation_status_text(&self) -> String {
+        if self.game.is_none() {
+            return "Translation status: select a game folder in Step 1.".to_owned();
+        }
+        if let Some(problem) = self.patch.problem() {
+            return format!("Translation status: the check failed: {problem}");
+        }
+        match self.patch.readiness() {
+            PatchReadiness::Checking => {
+                "Translation status: checking the game folder...".to_owned()
             }
-        };
-        let installation = store.installation(&game.root);
-        match installation.backup_state() {
-            Ok(BackupState::Recoverable(location)) => self.backup = Some(location),
-            Ok(BackupState::EmptyRecord { .. }) => self.empty_record = true,
-            Ok(BackupState::None) => {}
-            Err(error) => self.readiness_problem = Some(error.to_string()),
+            PatchReadiness::NoRecord => {
+                "Translation status: No PromiliaEN patch recorded".to_owned()
+            }
+            PatchReadiness::EmptyRecord => {
+                "Translation status: No PromiliaEN patch recorded. An empty record from an \
+                 earlier version will be cleared when you install."
+                    .to_owned()
+            }
+            PatchReadiness::Installed => match self.patch.status() {
+                Some(status) => format!(
+                    "Translation status: Already patched ({} file{} verified)",
+                    status.files,
+                    if status.files == 1 { "" } else { "s" }
+                ),
+                None => "Translation status: Already patched".to_owned(),
+            },
+            PatchReadiness::Interrupted => match self.patch.status() {
+                Some(status) => format!(
+                    "Translation status: Install interrupted ({} of {} files installed). Restore \
+                     the original files.",
+                    status.installed, status.files
+                ),
+                None => "Translation status: Install interrupted".to_owned(),
+            },
+            PatchReadiness::Changed => {
+                "Translation status: A recorded file changed outside PromiliaEN".to_owned()
+            }
+            PatchReadiness::Unresolved => {
+                "Translation status: The patch record needs attention".to_owned()
+            }
         }
     }
 
@@ -632,7 +667,14 @@ impl App {
         if let Some(problem) = &self.catalog_problem {
             lines.push(problem.detail.clone());
         }
-        if let Some(problem) = &self.readiness_problem {
+        if let Some(problem) = self.patch.problem() {
+            lines.push(format!("The patch status could not be checked: {problem}"));
+        }
+        if let Some(problem) = self
+            .patch
+            .status()
+            .and_then(|status| status.problem.as_ref())
+        {
             lines.push(problem.clone());
         }
         if let Some(warning) = &self.settings_warning {
@@ -647,11 +689,22 @@ impl App {
                     lines.push(format!("{} {}", game.summary(), catalog.summary()));
                     if catalog.translated == 0 {
                         lines.push(validate::NO_TRANSLATIONS.to_owned());
-                    } else if self.backup.is_some() {
-                        lines
-                            .push("A backup of the original files is ready to restore.".to_owned());
                     } else {
-                        lines.push("Game folder and translation CSV are ready.".to_owned());
+                        match self.patch.readiness() {
+                            PatchReadiness::Installed => lines.push(
+                                "The game is already patched. Restore the original files to \
+                                 install again."
+                                    .to_owned(),
+                            ),
+                            PatchReadiness::Interrupted => lines.push(
+                                "An earlier install is incomplete. Restore the original files \
+                                 before installing again."
+                                    .to_owned(),
+                            ),
+                            _ => {
+                                lines.push("Game folder and translation CSV are ready.".to_owned())
+                            }
+                        }
                     }
                 }
                 (Some(game), None) => {
@@ -667,13 +720,6 @@ impl App {
                 (None, None) => {
                     lines.push("Choose the game folder and your translation CSV.".to_owned());
                 }
-            }
-            if self.empty_record {
-                lines.push(
-                    "An empty backup record from an earlier version will be cleared when you \
-                     install."
-                        .to_owned(),
-                );
             }
         }
         lines.join("\r\n")
@@ -703,6 +749,7 @@ impl App {
             .map(|problem| problem.short.clone())
             .unwrap_or_default();
         let install_note = self.readiness().install_note;
+        let translation_status = self.translation_status_text();
         self.status = self.describe_status();
         unsafe {
             set_text(self.controls.game_path, &game_path);
@@ -710,6 +757,7 @@ impl App {
             set_text(self.controls.catalog_path, &catalog_path);
             set_text(self.controls.catalog_note, &catalog_note);
             set_text(self.controls.install_note, install_note);
+            set_text(self.controls.translation_status, &translation_status);
             set_text(self.controls.status, &self.status);
         }
         self.refresh_enabled();
@@ -720,7 +768,7 @@ impl App {
         validate::Readiness::compute(
             self.game.as_ref(),
             self.catalog.as_ref(),
-            self.backup.is_some(),
+            self.patch.readiness(),
             self.busy.is_some(),
         )
     }
@@ -739,6 +787,64 @@ impl App {
         }
     }
 
+    /// Start a background patch check for the selected installation.
+    fn start_patch_check(&mut self) {
+        let Some(game) = self.game.clone() else {
+            self.patch.clear();
+            self.pending_check = None;
+            self.refresh_controls();
+            return;
+        };
+        let store = match Store::from_environment(&ProcessEnvironment) {
+            Ok(store) => store,
+            Err(error) => {
+                self.patch.fail(error.to_string());
+                self.pending_check = None;
+                self.refresh_controls();
+                return;
+            }
+        };
+        let check = self.patch.begin(store.installation(&game.root));
+        let slot = Arc::new(Mutex::new(None));
+        self.pending_check = Some(Arc::clone(&slot));
+        let window_address = self.window as isize;
+        std::thread::spawn(move || {
+            let delay = std::env::var("PROMILIAEN_GUI_CHECK_DELAY_MS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            let result = check
+                .installation
+                .patch_status()
+                .map_err(|error| error.to_string());
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some((check.generation, result));
+            }
+            unsafe {
+                PostMessageW(window_address as HWND, WM_APP_CHECK_DONE, 0, 0);
+            }
+        });
+        self.refresh_controls();
+    }
+
+    /// Apply a completed patch check, ignoring a result for an older folder.
+    fn finish_patch_check(&mut self) {
+        let Some(slot) = self.pending_check.as_ref().cloned() else {
+            return;
+        };
+        let outcome = slot.lock().ok().and_then(|mut slot| slot.take());
+        let Some((generation, result)) = outcome else {
+            return;
+        };
+        if self.patch.finish(generation, result) {
+            self.pending_check = None;
+            self.refresh_controls();
+        }
+    }
+
     fn choose_game_folder(&mut self) {
         let Some(folder) = pick_folder(self.window) else {
             return;
@@ -747,7 +853,7 @@ impl App {
         self.last_message = None;
         self.save_problem = self.persist();
         self.refresh_validation();
-        self.refresh_controls();
+        self.start_patch_check();
     }
 
     fn choose_catalog(&mut self) {
@@ -840,7 +946,9 @@ impl App {
             .take()
             .and_then(|pending| pending.lock().ok().and_then(|mut slot| slot.take()));
         self.busy = None;
+        let mut kind = None;
         if let Some(outcome) = outcome {
+            kind = Some(outcome.kind);
             match outcome.result {
                 Ok(message) => {
                     if let Some(path) = outcome.selected_csv {
@@ -855,7 +963,13 @@ impl App {
             }
             self.refresh_validation();
         }
-        self.refresh_controls();
+        // Install and restore change the game; recheck its patch state so the
+        // Step 3 status follows the result even when the operation failed.
+        if kind.is_some_and(|kind| matches!(kind, TaskKind::Apply | TaskKind::Restore)) {
+            self.start_patch_check();
+        } else {
+            self.refresh_controls();
+        }
     }
 
     /// Re-read the selected catalog immediately before writing, so a CSV that
@@ -969,6 +1083,7 @@ impl App {
             (self.controls.extract, layout.extract),
             (self.controls.update, layout.update),
             (self.controls.install_heading, layout.install_heading),
+            (self.controls.translation_status, layout.translation_status),
             (self.controls.install_note, layout.install_note),
             (self.controls.install, layout.install),
             (self.controls.restore, layout.restore),
@@ -1287,7 +1402,10 @@ unsafe extern "system" fn window_proc(
                 if !app.is_null() {
                     let id = GetDlgCtrlID(control);
                     problem = (id == ID_GAME_NOTE && (*app).game_problem.is_some())
-                        || (id == ID_CATALOG_NOTE && (*app).catalog_problem.is_some());
+                        || (id == ID_CATALOG_NOTE && (*app).catalog_problem.is_some())
+                        || (id == ID_TRANSLATION_STATUS
+                            && ((*app).patch.readiness().needs_attention()
+                                || (*app).patch.problem().is_some()));
                 }
                 SetBkMode(wparam as *mut c_void, TRANSPARENT as i32);
                 if problem {
@@ -1319,6 +1437,13 @@ unsafe extern "system" fn window_proc(
                 let app = app_pointer(window);
                 if !app.is_null() {
                     (*app).finish_task();
+                }
+                0
+            }
+            WM_APP_CHECK_DONE => {
+                let app = app_pointer(window);
+                if !app.is_null() {
+                    (*app).finish_patch_check();
                 }
                 0
             }
@@ -1492,6 +1617,14 @@ fn trim_nul(buffer: &[u16]) -> Vec<u16> {
 }
 
 fn pick_folder(owner: HWND) -> Option<PathBuf> {
+    // Automated tests switch game folders without driving the shell folder
+    // dialog, which has no scriptable path field on current Windows.
+    if let Ok(path) = std::env::var("PROMILIAEN_GUI_FOLDER_PATH") {
+        let path = path.trim();
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
     let title = wide("Select the folder that contains AzurPromiliaJP.exe");
     let mut display = vec![0u16; 260];
     let browse = BROWSEINFOW {
