@@ -167,7 +167,7 @@ Clippy is not part of the gate yet because the codebase still reports warnings; 
 
 ### Cutting a release
 
-1. Bump `version` in `Cargo.toml`. The tag has to match it.
+1. Bump `version` in `Cargo.toml`. The tag has to match it. Optionally add `docs/release-notes/vX.Y.Z.md`; when it exists, the workflow publishes it as the release description instead of generating notes from commits.
 2. Run the full checks, tag the tested version, and push the tag:
 
    ```powershell
@@ -177,7 +177,7 @@ Clippy is not part of the gate yet because the codebase still reports warnings; 
 
    A real release requires a clean working tree and does not reuse an existing tag. The dry run never creates or pushes a tag, so it is safe from a clean checkout.
 
-3. Watch **Actions → Release**. `release.yml` stops when the tag does not match `Cargo.toml`, runs `scripts/check.ps1` again on a fresh machine, builds both executables with `scripts/stage.ps1`, zips `dist/PromiliaEN-Windows-x64/` with a SHA-256 file, and creates the release `PromiliaEN vX.Y.Z` with those two files and notes generated from the commits since the last tag. The zip is also kept as a workflow artifact for 90 days.
+3. Watch **Actions → Release**. `release.yml` stops when the tag does not match `Cargo.toml`, runs `scripts/check.ps1` again on a fresh machine, builds both executables with `scripts/stage.ps1`, zips `dist/PromiliaEN-Windows-x64/` with a SHA-256 file, and creates the release `PromiliaEN vX.Y.Z` with those two files. The release description comes from `docs/release-notes/vX.Y.Z.md` when that file exists, otherwise from notes generated from the commits since the last tag. The zip is also kept as a workflow artifact for 90 days.
 
 No secret is needed: the workflow uses the built-in `GITHUB_TOKEN` and asks for `contents: write`, which is all it takes to create a release in this repository.
 

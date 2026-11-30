@@ -95,10 +95,18 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $tag = $env:GITHUB_REF_NAME
           $zip = "dist/PromiliaEN-$tag-Windows-x64.zip"
+          $notes = "docs/release-notes/$tag.md"
+          $hasNotes = Test-Path -LiteralPath $notes
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             # Rerunning a job must not fail just because the release exists.
             gh release upload $tag $zip "$zip.sha256" --clobber
+            if ($hasNotes) { gh release edit $tag --notes-file $notes }
+          } elseif ($hasNotes) {
+            gh release create $tag $zip "$zip.sha256" `
+              --title "PromiliaEN $tag" `
+              --notes-file $notes `
+              --verify-tag
           } else {
             gh release create $tag $zip "$zip.sha256" `
               --title "PromiliaEN $tag" `
