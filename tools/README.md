@@ -78,6 +78,37 @@ The reference hint pack used by `static_ui.cjs` is not present in this build,
 so the capture was located with `static_ui.findTable`; see
 `data/golden/README.md` for its hashes.
 
+## Performance measurement (T-026)
+
+The measured workload is the staged original revision 3283940 in
+`tmp/baseline-game` (275,980,721 bytes on the local C: drive), with static UI
+included and `data/golden/japanese_local_with_static_ui.csv` as the prior
+catalog. Build both release tools (copy `reference/` somewhere writable and run
+`cargo build --release --locked` there). Set `PROMILIAEN_GAME_DIR`,
+`PROMILIAEN_STATE_DIR`, and `PROMILIAEN_UNITY_KEY` (derive it transiently with
+`extract_key.cjs --selftest`; never print or commit it), then run three warm
+repetitions of each:
+
+```powershell
+target/release/promiliaen.exe extract out.csv
+target/release/promiliaen.exe update data/golden/japanese_local_with_static_ui.csv out-updated.csv
+<reference>/azur-promilia-locale.exe export-all tmp/baseline-game ref.csv
+<reference>/azur-promilia-locale.exe export-all tmp/baseline-game ref-updated.csv --carry-from data/golden/japanese_local_with_static_ui.csv
+```
+
+Warm medians on a 6-CPU i5-11400H / 8 GiB / Windows 10 machine: Rust Extract
+4.216 s, reference Extract 5.368 s; Rust Update 4.999 s, reference Update
+5.448 s. Rust peak working sets were 466 MiB (Extract) and 583 MiB (Update);
+the reference figures include its Node child. Both tools produce the same
+180,199 rows (176,513 table, 113 startup, 3,573 static UI); the old CLI uses
+minimal CSV quoting and a different static UI/startup order, so compare parsed
+rows rather than bytes. The phase log from a run splits Rust Extract into
+codec recovery 1.63 s, row generation about 1.0 s, candidate scanning 0.85 s,
+CSV render/write 0.27 s, decode 0.20 s, and archive reads 0.13 s. Codec
+recovery is the first bottleneck shared by Extract and Update. The measurement
+script and raw results from the session are under the git-ignored
+`tmp/measure/`.
+
 ## Sample catalog
 
 `data/strings.sample.csv` is maintained by hand. `tests/sample_catalog.rs`

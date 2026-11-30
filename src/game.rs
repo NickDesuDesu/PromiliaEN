@@ -78,6 +78,7 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
             ),
         );
         let mut archives = Vec::with_capacity(group.candidates.len());
+        let load_started = std::time::Instant::now();
         for (index, candidate) in group.candidates.iter().enumerate() {
             if index > 0 && index % 200 == 0 {
                 diag::info(
@@ -92,10 +93,27 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
             }
             archives.push(candidate.load()?);
         }
+        diag::info(
+            "extract",
+            "load",
+            &format!(
+                "{} archives read in {:.3}s",
+                archives.len(),
+                load_started.elapsed().as_secs_f64()
+            ),
+        );
         let references = archives.iter().map(Vec::as_slice).collect::<Vec<&[u8]>>();
+        let codec_started = std::time::Instant::now();
         let codec = match Codec::recover(&references) {
             Ok(codec) => {
-                diag::info("extract", "codec", "wrapped archive codec recovered");
+                diag::info(
+                    "extract",
+                    "codec",
+                    &format!(
+                        "codec recovered in {:.3}s",
+                        codec_started.elapsed().as_secs_f64()
+                    ),
+                );
                 codec
             }
             Err(error) => {
