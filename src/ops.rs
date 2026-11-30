@@ -1021,18 +1021,41 @@ fn write_new_file(output: &Path, bytes: &[u8]) -> Result<(), OpsError> {
 
 /// Whether every recorded destination sits inside `root`'s data folder.
 fn belongs_to(backup: &Backup, root: &Path) -> bool {
-    let data = root.join(GAME_DATA_DIR);
+    let data = normalized(&resolved(&root.join(GAME_DATA_DIR)));
     !backup.files().is_empty()
-        && backup
-            .files()
-            .iter()
-            .all(|file| path_is_under(Path::new(&file.path), &data))
+        && backup.files().iter().all(|file| {
+            let path = normalized(&resolved(Path::new(&file.path)));
+            path == data || path.starts_with(&format!("{data}/"))
+        })
 }
 
-fn path_is_under(path: &Path, root: &Path) -> bool {
-    let path = normalized(path);
-    let root = normalized(root);
-    path == root || path.starts_with(&format!("{root}/"))
+/// One spelling for a folder or file, whichever spelling the caller used.
+///
+/// `%TEMP%` can be the 8.3 short name (`C:\Users\RUNNER~1\...`) while
+/// `canonicalize` returns the long name, and a manifest written through a
+/// junction or a `..` segment records that spelling. Resolving both sides
+/// before comparing keeps one installation's backup from looking foreign.
+/// Parts that do not exist keep their spelling after the deepest existing
+/// folder is resolved, so a deleted destination still matches its installation.
+fn resolved(path: &Path) -> PathBuf {
+    let mut candidate = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(&candidate) {
+            let mut full = canonical;
+            for part in missing.iter().rev() {
+                full.push(part);
+            }
+            return full;
+        }
+        match (candidate.file_name(), candidate.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name.to_os_string());
+                candidate = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 fn normalized(path: &Path) -> String {
@@ -1415,6 +1438,27 @@ mod tests {
         let backup = Backup::open(&backup_dir).expect("open");
 
         assert!(belongs_to(&backup, &install));
+        // On a runner, `%TEMP%` is the 8.3 short name (`C:\Users\RUNNER~1\...`)
+        // while `canonicalize` returns `\\?\C:\Users\runneradmin\...`, so this
+        // asserts that two Windows spellings of one folder are the same folder.
         assert!(belongs_to(&backup, &canonical_or_absolute(&install)));
+    }
+
+    #[test]
+    fn a_folder_spelled_through_a_parent_segment_matches_the_same_install() {
+        let temp = TempDir::new().expect("temp directory");
+        let install = temp.path().join("Game");
+        fs::create_dir_all(install.join(GAME_DATA_DIR)).expect("create data folder");
+        let destination = install.join(GAME_DATA_DIR).join("resources.assets");
+        let backup_dir = temp.path().join("legacy");
+        fs::write(&destination, b"original").expect("write destination");
+        Backup::create(&backup_dir, &[destination]).expect("backup");
+        let backup = Backup::open(&backup_dir).expect("open");
+
+        let through_parent = temp.path().join("Game").join("..").join("Game");
+        assert!(belongs_to(&backup, &through_parent));
+        // A folder that does not exist keeps the spelling of its deepest
+        // existing parent, so it is still a different installation.
+        assert!(!belongs_to(&backup, &temp.path().join("Other Game")));
     }
 }
