@@ -1,0 +1,50 @@
+# Run the same checks as scripts/check.ps1 on every push and pull request.
+#
+# The patcher is a Windows-only Rust program (windows-sys, Win32 GUI), so the
+# checks run on windows-latest with the MSVC toolchain.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to the same branch replaces the run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Formatting and tests
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust with rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache the Cargo registry and target folder
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run the test suite
+        run: cargo test --locked
+
+      # Clippy is not a gate yet: the codebase still has warnings, so `-D
+      # warnings` would fail every push. Run `cargo clippy --fix` in its own
+      # commit and add the step back when the tree is clean.
+

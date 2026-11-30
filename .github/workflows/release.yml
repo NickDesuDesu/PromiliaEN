@@ -1,0 +1,108 @@
+# Build the Windows executables and publish them when a version tag is pushed.
+#
+# scripts/release.ps1 runs the checks, creates the vX.Y.Z tag, and pushes it.
+# This workflow takes over from there: it checks the tag against Cargo.toml,
+# runs the same checks again on a clean machine, builds the two executables
+# with scripts/stage.ps1, packages them as a zip with a SHA-256 checksum, and
+# creates the GitHub release with auto-generated notes.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Lets you pick a tag in the Actions tab and rebuild it without changing it.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag against Cargo.toml
+        shell: pwsh
+        run: |
+          $declared = (Select-String -Path Cargo.toml -Pattern '(?m)^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $expected = "v$declared"
+          if ($env:GITHUB_REF_NAME -ne $expected) {
+            Write-Host "::error::Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $expected. Bump the version, commit, and tag again."
+            exit 1
+          }
+          Write-Host "Tag $env:GITHUB_REF_NAME matches Cargo.toml."
+
+      - name: Install Rust with rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache the Cargo registry and target folder
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run the full check
+        run: powershell -NoProfile -File scripts/check.ps1
+
+      - name: Build and stage the executables
+        run: powershell -NoProfile -File scripts/stage.ps1
+
+      - name: Smoke-test the staged console binary
+        shell: pwsh
+        run: |
+          & "dist/PromiliaEN-Windows-x64/promiliaen.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package the zip and checksum
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $folder = "dist/PromiliaEN-Windows-x64"
+          $zip = "dist/PromiliaEN-$tag-Windows-x64.zip"
+          Compress-Archive -Path "$folder/*" -DestinationPath $zip -CompressionLevel Optimal
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $zip)" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Keep the zip as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PromiliaEN-${{ github.ref_name }}-Windows-x64
+          path: |
+            dist/PromiliaEN-*-Windows-x64.zip
+            dist/PromiliaEN-*-Windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish the GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A failing probe must not stop the step, so errors are non-terminating.
+          $ErrorActionPreference = 'Continue'
+          $tag = $env:GITHUB_REF_NAME
+          $zip = "dist/PromiliaEN-$tag-Windows-x64.zip"
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            # Rerunning a job must not fail just because the release exists.
+            gh release upload $tag $zip "$zip.sha256" --clobber
+          } else {
+            gh release create $tag $zip "$zip.sha256" `
+              --title "PromiliaEN $tag" `
+              --generate-notes `
+              --verify-tag
+          }
+          if ($LASTEXITCODE -ne 0) { exit 1 }

@@ -1,0 +1,9 @@
+# Keep the workflow actions current. Dependabot opens one pull request a month
+# when actions/checkout@v4 and friends have a newer release.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3

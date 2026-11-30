@@ -157,11 +157,47 @@ T-016 adds a Rust batch translation command. It processes blank translations, ap
 
 ## Release
 
-Run the full checks, tag the tested version, and push the tag with:
+Every release is built on GitHub's Windows runner from a version tag, so the zip on the Releases page always comes from a clean checkout of a tested commit. The workflows live in `.github/workflows/`.
+
+### What runs on a push
+
+`ci.yml` runs on every push to `main`, on every pull request, and on demand from the Actions tab. On `windows-latest` it runs the same checks as `scripts/check.ps1`: `cargo fmt --all -- --check`, then `cargo test --locked`. A red run means the push would not build the app, so fix it before tagging. A newer push to the same branch cancels a run that is still going, and the Cargo registry and `target/` are cached between runs.
+
+Clippy is not part of the gate yet because the codebase still reports warnings; `cargo clippy --locked --all-targets` should pass clean before `-D warnings` is added to `ci.yml`.
+
+### Cutting a release
+
+1. Bump `version` in `Cargo.toml`. The tag has to match it.
+2. Run the full checks, tag the tested version, and push the tag:
+
+   ```powershell
+   powershell -File scripts/release.ps1 -DryRun   # checks only; prints the tag commands
+   powershell -File scripts/release.ps1           # checks, tag, and push
+   ```
+
+   A real release requires a clean working tree and does not reuse an existing tag. The dry run never creates or pushes a tag, so it is safe from a clean checkout.
+
+3. Watch **Actions → Release**. `release.yml` stops when the tag does not match `Cargo.toml`, runs `scripts/check.ps1` again on a fresh machine, builds both executables with `scripts/stage.ps1`, zips `dist/PromiliaEN-Windows-x64/` with a SHA-256 file, and creates the release `PromiliaEN vX.Y.Z` with those two files and notes generated from the commits since the last tag. The zip is also kept as a workflow artifact for 90 days.
+
+No secret is needed: the workflow uses the built-in `GITHUB_TOKEN` and asks for `contents: write`, which is all it takes to create a release in this repository.
+
+### If a release build fails
+
+The tag is already pushed, so fix the problem on `main`, then delete the failed tag and release before tagging again:
 
 ```powershell
-powershell -File scripts/release.ps1 -DryRun   # checks only; prints the tag commands
-powershell -File scripts/release.ps1           # checks, tag, and push
+gh release delete v0.1.0 --yes
+git push origin :v0.1.0
+git tag -d v0.1.0
 ```
 
-A real release requires a clean working tree and does not reuse an existing tag. The dry run never creates or pushes a tag, so it is safe from a clean checkout.
+Re-running a failed job is safe: the publish step uploads over an existing release instead of failing. You can also start **Release** from the Actions tab, choose a tag, and rebuild it without changing the tag.
+
+### Checking a download
+
+The release includes `PromiliaEN-vX.Y.Z-Windows-x64.zip.sha256`. Compare it with the downloaded zip:
+
+```powershell
+(Get-FileHash .\PromiliaEN-v0.1.0-Windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+Get-Content .\PromiliaEN-v0.1.0-Windows-x64.zip.sha256
+```
