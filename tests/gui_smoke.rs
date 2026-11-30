@@ -10,18 +10,20 @@ mod common;
 
 use common::gui::wait_for_window;
 
+use std::ffi::c_void;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, EnumWindows, GW_CHILD, GW_HWNDNEXT, GetClassLongPtrW, GetClassNameW, GetDlgItem,
     GetNextDlgTabItem, GetWindow, GetWindowThreadProcessId, ICON_BIG, IsWindow, PostMessageW,
-    SendMessageW, WM_CLOSE, WM_COMMAND, WM_GETICON, WM_GETTEXT, WS_TABSTOP,
+    SPI_GETWORKAREA, SendMessageW, SystemParametersInfoW, WM_CLOSE, WM_COMMAND, WM_GETICON,
+    WM_GETTEXT, WS_TABSTOP,
 };
 
 use promiliaen::catalog::{self, Row, RowKind};
@@ -52,17 +54,29 @@ fn the_layout_fits_at_100_125_and_150_percent() {
             "every control fits at {scale}: {:?}",
             report.controls
         );
-        let expected_width = (740.0 * scale).round() as i32;
-        let expected_height = (492.0 * scale).round() as i32;
+        assert!(
+            report.scale <= scale + 1e-9,
+            "the window grew past the requested {scale}"
+        );
+        if (report.scale - scale).abs() > 1e-9 {
+            eprintln!(
+                "scale {scale} does not fit this desktop; the window used {}",
+                report.scale
+            );
+        }
+        let expected_width = (f64::from(gui::layout::CLIENT_WIDTH) * report.scale).round() as i32;
+        let expected_height = (f64::from(gui::layout::CLIENT_HEIGHT) * report.scale).round() as i32;
         assert!(
             report.client_width >= expected_width,
-            "client {} is narrower than {expected_width} at {scale}",
-            report.client_width
+            "client {} is narrower than {expected_width} at {}",
+            report.client_width,
+            report.scale
         );
         assert!(
             report.client_height >= expected_height,
-            "client {} is shorter than {expected_height} at {scale}",
-            report.client_height
+            "client {} is shorter than {expected_height} at {}",
+            report.client_height,
+            report.scale
         );
         let buttons = report
             .controls
@@ -78,6 +92,45 @@ fn the_layout_fits_at_100_125_and_150_percent() {
         checked.push(scale);
     }
     assert_eq!(checked, vec![1.0, 1.25, 1.5]);
+}
+
+#[test]
+fn a_scale_larger_than_the_desktop_shrinks_to_fit() {
+    let mut work = RECT::default();
+    unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut c_void, 0);
+    }
+    let work_width = work.right - work.left;
+    let work_height = work.bottom - work.top;
+    assert!(
+        work_width > 0 && work_height > 0,
+        "the desktop reports no work area"
+    );
+
+    // A window a quarter larger than the work area cannot fit. The window must
+    // keep every control inside its client instead of letting Windows clamp the
+    // window on a small desktop (the 1024x768 runner does).
+    let requested = ((f64::from(work_width) / f64::from(gui::layout::CLIENT_WIDTH))
+        .max(f64::from(work_height) / f64::from(gui::layout::CLIENT_HEIGHT)))
+        * 1.25;
+    let report = gui::self_check(Some(requested)).expect("build the hidden window");
+
+    assert!(
+        report.scale < requested,
+        "the window kept {} although the desktop cannot hold {requested}",
+        report.scale
+    );
+    assert!(
+        report.client_width <= work_width && report.client_height <= work_height,
+        "the {}x{} client does not fit the {work_width}x{work_height} work area",
+        report.client_width,
+        report.client_height
+    );
+    assert!(
+        report.controls.iter().all(|control| control.inside),
+        "every control fits after shrinking: {:?}",
+        report.controls
+    );
 }
 
 #[test]

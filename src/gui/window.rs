@@ -380,13 +380,18 @@ impl App {
     }
 
     /// Size the window so its client area matches the logical layout.
+    ///
+    /// A requested scale (`PROMILIAEN_GUI_SCALE` or `--scale`) is a cap, not a
+    /// promise: when the fixed layout would be larger than the desktop, the
+    /// window shrinks until it fits. Otherwise Windows clamps the window itself
+    /// on small desktops and the controls sit outside the visible client.
     fn fit(&mut self) {
         unsafe {
             let mut work = RECT::default();
             SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut c_void, 0);
             let work_width = work.right - work.left;
             let work_height = work.bottom - work.top;
-            if self.forced_scale.is_none() {
+            if work_width > 0 && work_height > 0 {
                 let mut outer = RECT {
                     left: 0,
                     top: 0,

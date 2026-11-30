@@ -14,6 +14,11 @@ Build each capability in Rust. The acceptance criteria describe observable behav
 
 ## Done
 
+- [x] **T-033 - Shrink the window when the desktop is too small for the requested scale.** On the 1024x768 CI runner, `--self-check --scale 1.5` asked for a 1110x738 client, Windows clamped the window to 1028x749, and the self-check rejected the 1062-pixel log control outside it. Treat the requested scale as a cap and shrink the window until it fits, as the system scale already did.
+      **Cause:** `fit` skipped the work-area check whenever `PROMILIAEN_GUI_SCALE` or `--scale` was set, so the requested window could be larger than the desktop. Small desktops then clamp the window themselves and the fixed layout ends up outside the visible client.
+      **Fix:** `fit` always compares the window with the work area and lowers the scale, fonts, and control rectangles when they do not fit, keeping the existing 1% margin. A requested scale is now a cap rather than a promise.
+      **Verified:** `gui_smoke` compares the client area with the scale the window reports instead of the requested one, and prints the scale it used when the desktop is too small. A new `a_scale_larger_than_the_desktop_shrinks_to_fit` test asks for a window 25% larger than this desktop and asserts the window shrank and every control is inside. Full suite passes.
+
 - [x] **T-032 - Recognise one installation spelled two ways.** A backup written while Windows spelled the game folder with an 8.3 short name was reported as another installation's, which blocked restore. Compare a recorded destination with the installation after resolving both to one spelling.
       **Cause:** `belongs_to` compared lower-cased strings. `Installation` stores the canonical `\\?\` path while the manifest keeps the spelling the caller supplied, so a runner whose `%TEMP%` is `C:\Users\RUNNER~1\...` failed five `ops` tests with `ForeignBackup` on 30 November 2026; a user who selects the game folder through a short name or a junction is refused the same way.
       **Fix:** `resolved` canonicalises the deepest existing part of a path and re-appends the rest, so 8.3 names, junctions, `..` segments, and `\\?\` prefixes compare equal while a deleted destination still matches its installation. `belongs_to` resolves the data folder once and each recorded destination once instead of comparing raw strings.
