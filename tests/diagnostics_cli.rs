@@ -290,21 +290,10 @@ fn an_unwritable_log_folder_does_not_hide_the_result() {
 }
 
 #[test]
-fn concurrent_sessions_and_rotation_keep_the_folder_bounded() {
+fn concurrent_sessions_write_their_own_logs() {
     let temp = TempDir::new().expect("temp directory");
     let game = common::build_synthetic_game(&temp.path().join("Game"));
     let state = temp.path().join("state");
-    fs::create_dir_all(state.join("logs")).expect("create logs folder");
-    for index in 0..25 {
-        fs::write(
-            state
-                .join("logs")
-                .join(format!("promiliaen-20000101-000000-000-{index:04}.log")),
-            b"old session",
-        )
-        .expect("write old log");
-    }
-
     let mut children = Vec::new();
     for _ in 0..2 {
         children.push(
@@ -322,21 +311,42 @@ fn concurrent_sessions_and_rotation_keep_the_folder_bounded() {
     for child in children {
         success(&child.wait_with_output().expect("wait for the session"));
     }
+
+    let sessions = logs(&state)
+        .into_iter()
+        .filter(|path| {
+            fs::read_to_string(path)
+                .map(|text| text.contains("entry=cli"))
+                .unwrap_or(false)
+        })
+        .count();
+    assert!(sessions >= 2, "both sessions wrote a log");
+}
+
+#[test]
+fn rotation_keeps_the_folder_bounded() {
+    let temp = TempDir::new().expect("temp directory");
+    let game = common::build_synthetic_game(&temp.path().join("Game"));
+    let state = temp.path().join("state");
+    fs::create_dir_all(state.join("logs")).expect("create logs folder");
+    for index in 0..25 {
+        fs::write(
+            state
+                .join("logs")
+                .join(format!("promiliaen-20000101-000000-000-{index:04}.log")),
+            b"old session",
+        )
+        .expect("write old log");
+    }
+
+    success(&run(temp.path(), &game, &state, &["doctor"]));
+
     let files = logs(&state);
     assert!(
         files.len() <= promiliaen::diag::MAX_SESSION_LOGS,
         "{files:?}"
     );
-    assert!(
-        files.iter().any(|path| {
-            fs::read_to_string(path)
-                .map(|text| text.contains("entry=cli"))
-                .unwrap_or(false)
-        }),
-        "the concurrent sessions wrote their own logs"
-    );
-
-    let newest = logs(&state)
+    let newest = files
         .into_iter()
         .max_by_key(|path| fs::metadata(path).and_then(|m| m.modified()).ok())
         .expect("a fresh log");

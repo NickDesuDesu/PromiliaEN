@@ -102,6 +102,12 @@ pub struct Layout {
     pub restore: Rect,
     /// Result of the last action.
     pub status: Rect,
+    /// Read-only session log view (T-025).
+    pub log_view: Rect,
+    /// "Copy Logs" (T-025).
+    pub copy_logs: Rect,
+    /// "Open Logs Folder" (T-025).
+    pub open_logs: Rect,
     /// Full-width "Launch Game" (T-021).
     pub launch: Rect,
 }
@@ -112,23 +118,26 @@ impl Layout {
         let s = |value: i32| (f64::from(value) * scale).round() as i32;
         let r = |x, y, width, height| Rect::new(s(x), s(y), s(width), s(height));
         Self {
-            game_heading: r(16, 12, 528, 18),
-            game_path: r(16, 32, 428, 24),
-            game_browse: r(452, 32, 92, 24),
-            game_note: r(16, 58, 528, 28),
-            catalog_heading: r(16, 90, 528, 18),
-            catalog_path: r(16, 110, 428, 24),
-            catalog_browse: r(452, 110, 92, 24),
-            catalog_note: r(16, 136, 528, 28),
-            extract: r(16, 168, 120, 26),
-            update: r(144, 168, 120, 26),
-            install_heading: r(16, 196, 528, 18),
-            translation_status: r(16, 218, 528, 30),
-            install_note: r(16, 252, 528, 22),
-            install: r(16, 278, 120, 26),
-            restore: r(144, 278, 140, 26),
-            status: r(16, 308, 528, 70),
-            launch: r(16, 384, 528, 32),
+            game_heading: r(16, 10, 528, 18),
+            game_path: r(16, 30, 428, 24),
+            game_browse: r(452, 30, 92, 24),
+            game_note: r(16, 56, 528, 14),
+            catalog_heading: r(16, 74, 528, 18),
+            catalog_path: r(16, 94, 428, 24),
+            catalog_browse: r(452, 94, 92, 24),
+            catalog_note: r(16, 120, 528, 14),
+            extract: r(16, 138, 120, 24),
+            update: r(144, 138, 120, 24),
+            install_heading: r(16, 166, 528, 18),
+            translation_status: r(16, 186, 528, 18),
+            install_note: r(16, 206, 528, 14),
+            install: r(16, 222, 120, 24),
+            restore: r(144, 222, 140, 24),
+            status: r(16, 250, 528, 22),
+            log_view: r(16, 276, 528, 78),
+            copy_logs: r(16, 358, 120, 24),
+            open_logs: r(144, 358, 160, 24),
+            launch: r(16, 386, 528, 32),
         }
     }
 
@@ -142,7 +151,7 @@ impl Layout {
 
     /// Every control, in tab order, for layout checks.
     #[allow(dead_code)]
-    pub fn interactive(self) -> [(Rect, &'static str); 8] {
+    pub fn interactive(self) -> [(Rect, &'static str); 11] {
         [
             (self.game_path, "game path"),
             (self.game_browse, "game browse"),
@@ -152,12 +161,15 @@ impl Layout {
             (self.update, "update"),
             (self.install, "install"),
             (self.restore, "restore"),
+            (self.log_view, "log view"),
+            (self.copy_logs, "copy logs"),
+            (self.open_logs, "open logs"),
         ]
     }
 
     /// Every positioned rectangle, for overlap and bounds checks.
     #[allow(dead_code)]
-    pub fn all(self) -> [(&'static str, Rect); 17] {
+    pub fn all(self) -> [(&'static str, Rect); 20] {
         [
             ("game heading", self.game_heading),
             ("game path", self.game_path),
@@ -175,6 +187,9 @@ impl Layout {
             ("install", self.install),
             ("restore", self.restore),
             ("status", self.status),
+            ("log view", self.log_view),
+            ("copy logs", self.copy_logs),
+            ("open logs", self.open_logs),
             ("launch", self.launch),
         ]
     }

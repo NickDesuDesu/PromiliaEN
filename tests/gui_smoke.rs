@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, EnumWindows, GW_CHILD, GW_HWNDNEXT, GetClassLongPtrW, GetClassNameW, GetDlgItem,
     GetNextDlgTabItem, GetWindow, GetWindowThreadProcessId, ICON_BIG, IsWindow, PostMessageW,
@@ -39,7 +40,10 @@ fn the_layout_fits_at_100_and_150_percent() {
     for scale in [1.0_f64, 1.5] {
         let report = gui::self_check(Some(scale)).expect("build the hidden window");
         assert_eq!(report.title, versioned_title());
-        assert_eq!(report.tab_order, vec![GAME_ID, 102, CATALOG_ID, 112]);
+        assert_eq!(
+            report.tab_order,
+            vec![GAME_ID, 102, CATALOG_ID, 112, 151, 152, 153]
+        );
         assert_eq!(report.icon, (32, 32), "the icon entry chosen by the app");
         assert!(
             report.controls.iter().all(|control| control.inside),
@@ -63,11 +67,11 @@ fn the_layout_fits_at_100_and_150_percent() {
             .iter()
             .filter(|control| control.class == "Button" && control.tabstop)
             .count();
-        assert_eq!(buttons, 7, "every action has a tab stop");
+        assert_eq!(buttons, 9, "every action has a tab stop");
         assert_eq!(
             report.tab_order,
-            vec![GAME_ID, 102, CATALOG_ID, 112],
-            "with no selections, the browse controls are the tab stops"
+            vec![GAME_ID, 102, CATALOG_ID, 112, 151, 152, 153],
+            "with no selections, the browse controls and log actions are the tab stops"
         );
         checked.push(scale);
     }
@@ -99,6 +103,9 @@ fn the_binary_opens_a_versioned_window_and_restores_both_paths() {
         });
 
     assert_eq!(window_text(window), versioned_title());
+    // Wait for the startup patch check, which controls whether Install is a
+    // tab stop when the window opens.
+    wait_for_enabled(window, 132, Duration::from_secs(30));
     unsafe {
         assert_ne!(
             SendMessageW(window, WM_GETICON, ICON_BIG as usize, 0),
@@ -119,10 +126,16 @@ fn the_binary_opens_a_versioned_window_and_restores_both_paths() {
         find_window(window, CATALOG_ID).map(window_text),
         Some(catalog_path.display().to_string())
     );
-    assert_eq!(tab_stop_children(window), 9, "every control has a tab stop");
+    assert_eq!(
+        tab_stop_children(window),
+        12,
+        "every control has a tab stop"
+    );
     assert_eq!(
         tab_order(window),
-        vec![GAME_ID, 102, CATALOG_ID, 112, 121, 122, 132, 141],
+        vec![
+            GAME_ID, 102, CATALOG_ID, 112, 121, 122, 132, 151, 152, 153, 141
+        ],
         "the enabled actions follow the browse controls"
     );
 
@@ -270,6 +283,19 @@ fn a_moved_file_leaves_the_other_selection_usable() {
     assert!(note.contains("does not exist"), "{note}");
 
     close_and_wait(&mut session.child, window);
+}
+
+fn wait_for_enabled(parent: HWND, id: i32, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if let Some(control) = control(parent, id) {
+            if unsafe { IsWindowEnabled(control) } != 0 {
+                return true;
+            }
+        }
+        sleep(Duration::from_millis(100));
+    }
+    false
 }
 
 fn control(parent: HWND, id: i32) -> Option<HWND> {

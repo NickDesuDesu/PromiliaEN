@@ -16,6 +16,7 @@
 //! the patcher still runs; [`write_error`] lets the interfaces surface the
 //! problem without replacing the operation's own result.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,8 @@ pub const LOG_PREFIX: &str = "promiliaen-";
 pub const MAX_SESSION_LOGS: usize = 20;
 /// Bytes one session may write before it stops with a truncation note.
 pub const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+/// Lines kept in memory for the window's log view.
+pub const MAX_TAIL_LINES: usize = 1_000;
 
 /// Which program opened the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +76,19 @@ struct Inner {
     bytes: u64,
     error: Option<String>,
     truncated: bool,
+    tail: VecDeque<(u64, String)>,
+    next_seq: u64,
+}
+
+/// Lines the window has not rendered yet.
+#[derive(Debug, Default)]
+pub struct Tail {
+    /// Complete log lines after the requested sequence number.
+    pub lines: Vec<String>,
+    /// Sequence number of the last retained line.
+    pub next: u64,
+    /// Whether events the caller has not seen were already rotated out.
+    pub dropped: bool,
 }
 
 /// One open log file.
@@ -112,6 +128,8 @@ impl Session {
                 bytes: 0,
                 error: None,
                 truncated: false,
+                tail: VecDeque::new(),
+                next_seq: 0,
             }),
         };
         session.log(
@@ -139,6 +157,29 @@ impl Session {
         self.inner.lock().ok().and_then(|inner| inner.error.clone())
     }
 
+    /// Lines logged after `after`, up to the bounded in-memory tail.
+    pub fn tail_after(&self, after: u64) -> Tail {
+        let Ok(inner) = self.inner.lock() else {
+            return Tail::default();
+        };
+        let oldest = inner
+            .tail
+            .front()
+            .map(|(sequence, _)| *sequence)
+            .unwrap_or(inner.next_seq);
+        let dropped = after < inner.next_seq && after + 1 < oldest;
+        Tail {
+            lines: inner
+                .tail
+                .iter()
+                .filter(|(sequence, _)| *sequence > after)
+                .map(|(_, line)| line.clone())
+                .collect(),
+            next: inner.next_seq,
+            dropped,
+        }
+    }
+
     /// Append one event.
     fn log(&self, level: Level, operation: &str, phase: &str, detail: &str) {
         let line = format!(
@@ -154,6 +195,14 @@ impl Session {
             Ok(inner) => inner,
             Err(_) => return,
         };
+        let sequence = inner.next_seq + 1;
+        inner.next_seq = sequence;
+        inner
+            .tail
+            .push_back((sequence, line.trim_end_matches('\n').to_owned()));
+        while inner.tail.len() > MAX_TAIL_LINES {
+            inner.tail.pop_front();
+        }
         if inner.file.is_none() {
             return;
         }
@@ -266,6 +315,11 @@ pub fn finish(summary: &str) {
 /// The first log-write failure, for the interfaces to surface.
 pub fn write_error() -> Option<String> {
     SESSION.get().and_then(|session| session.write_error())
+}
+
+/// Lines logged after `after` for the window's log view.
+pub fn tail_after(after: u64) -> Option<Tail> {
+    SESSION.get().map(|session| session.tail_after(after))
 }
 
 /// This session's log file.
@@ -388,6 +442,47 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn the_tail_is_bounded_and_reports_dropped_events() {
+        let temp = TempDir::new().expect("temp directory");
+        let session = Session::create(temp.path(), EntryPoint::Gui).expect("create session");
+        let extra = 50;
+        for index in 0..(MAX_TAIL_LINES + extra) {
+            session.log(Level::Info, "test", "burst", &format!("e{index}"));
+        }
+
+        let tail = session.tail_after(0);
+
+        assert_eq!(tail.lines.len(), MAX_TAIL_LINES);
+        assert!(tail.dropped, "the early events were rotated out");
+        assert_eq!(tail.next, (MAX_TAIL_LINES + extra + 1) as u64);
+        assert!(
+            tail.lines
+                .last()
+                .is_some_and(|line| line.ends_with(&format!("e{}", MAX_TAIL_LINES + extra - 1))),
+            "{:?}",
+            tail.lines.last()
+        );
+        let after = session.tail_after(tail.next);
+        assert!(after.lines.is_empty());
+        assert!(!after.dropped);
+    }
+
+    #[test]
+    fn a_short_tail_keeps_everything_after_the_requested_point() {
+        let temp = TempDir::new().expect("temp directory");
+        let session = Session::create(temp.path(), EntryPoint::Gui).expect("create session");
+        session.log(Level::Info, "extract", "package", "one");
+        let first = session.tail_after(0);
+        session.log(Level::Info, "extract", "package", "two");
+
+        let rest = session.tail_after(first.next);
+
+        assert!(!rest.dropped);
+        assert_eq!(rest.lines.len(), 1);
+        assert!(rest.lines[0].contains("extract package: two"));
+    }
 
     #[test]
     fn formats_utc_timestamps() {

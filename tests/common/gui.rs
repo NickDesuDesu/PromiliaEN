@@ -15,7 +15,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, EnumWindows, GetDlgItem, GetWindowThreadProcessId, IsWindow, PostMessageW,
-    SendMessageW, WM_CLOSE, WM_COMMAND, WM_GETTEXT,
+    SendMessageW, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 
 pub const IDOK: usize = 1;
@@ -178,6 +178,19 @@ pub fn control(parent: HWND, id: i32) -> Option<HWND> {
     (!handle.is_null()).then_some(handle)
 }
 
+/// Wait until a control exists; the window is enumerable slightly before its
+/// `WM_CREATE` handler has created every child.
+pub fn wait_for_control(parent: HWND, id: i32, timeout: Duration) -> Option<HWND> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if let Some(handle) = control(parent, id) {
+            return Some(handle);
+        }
+        sleep(Duration::from_millis(50));
+    }
+    None
+}
+
 /// Text of a window or control, read across processes.
 pub fn text(window: HWND) -> String {
     let mut buffer = vec![0u16; 2048];
@@ -190,6 +203,21 @@ pub fn text(window: HWND) -> String {
         )
     };
     String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+}
+
+/// Text of a large control, such as the log view.
+pub fn long_text(window: HWND) -> String {
+    let length = unsafe { SendMessageW(window, WM_GETTEXTLENGTH, 0, 0) };
+    let mut buffer = vec![0u16; length.max(0) as usize + 1];
+    let copied = unsafe {
+        SendMessageW(
+            window,
+            WM_GETTEXT,
+            buffer.len(),
+            buffer.as_mut_ptr() as isize,
+        )
+    };
+    String::from_utf16_lossy(&buffer[..copied.max(0) as usize])
 }
 
 /// Whether a control accepts input.

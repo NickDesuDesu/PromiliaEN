@@ -18,18 +18,28 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, GlobalFree, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
     DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetSysColor, GetSysColorBrush, HFONT, OUT_DEFAULT_PRECIS,
     SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::Controls::{
+    EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_LINESCROLL, EM_SCROLLCARET, EM_SETLIMITTEXT,
+    EM_SETSEL,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
@@ -38,21 +48,22 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, VK_RETURN};
 use windows_sys::Win32::UI::Shell::{
     BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
-    SHGetPathFromIDListW,
+    SHGetPathFromIDListW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, BN_CLICKED, CREATESTRUCTW, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_READONLY, GW_CHILD,
-    GW_HWNDNEXT, GWLP_USERDATA, GetClassLongPtrW, GetClientRect, GetDlgCtrlID, GetMessageW,
-    GetNextDlgTabItem, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IsDialogMessageW, LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
-    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, UnregisterClassW, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_GETICON, WM_KEYDOWN, WM_NCCREATE, WM_SETFONT,
-    WM_SETICON, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    DestroyIcon, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_READONLY, GW_CHILD, GW_HWNDNEXT, GWLP_USERDATA, GetClassLongPtrW, GetClientRect,
+    GetDlgCtrlID, GetMessageW, GetNextDlgTabItem, GetScrollInfo, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, ICON_BIG, ICON_SMALL, IDC_ARROW, IsDialogMessageW, KillTimer,
+    LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassW, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SPI_GETWORKAREA, SW_SHOW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetClassLongPtrW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, UnregisterClassW, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_GETICON, WM_GETTEXTLENGTH,
+    WM_KEYDOWN, WM_NCCREATE, WM_SETFONT, WM_SETICON, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::config::ProcessEnvironment;
@@ -87,9 +98,16 @@ const ID_INSTALL: i32 = 132;
 const ID_RESTORE: i32 = 133;
 const ID_TRANSLATION_STATUS: i32 = 134;
 const ID_LAUNCH: i32 = 141;
+const ID_LOG_VIEW: i32 = 151;
+const ID_COPY_LOGS: i32 = 152;
+const ID_OPEN_LOGS: i32 = 153;
 const ID_STATUS: i32 = 201;
 const WM_APP_TASK_DONE: u32 = 0x8000 + 1;
 const WM_APP_CHECK_DONE: u32 = 0x8000 + 2;
+const LOG_TIMER: usize = 1;
+const LOG_TIMER_MS: u32 = 150;
+const MAX_LOG_LINES: usize = 1_000;
+const CF_UNICODETEXT: u32 = 13;
 
 const NOTE_COLOR: u32 = 164; // RGB(164, 0, 0), dark red.
 
@@ -184,6 +202,8 @@ struct App {
     log_problem: Option<String>,
     patch: PatchWatcher,
     last_readiness: Option<validate::Readiness>,
+    log_seq: u64,
+    log_lines: Vec<String>,
     busy: Option<&'static str>,
     pending: Option<Arc<Mutex<Option<TaskOutcome>>>>,
     pending_check: Option<Arc<Mutex<Option<(u64, Result<PatchStatus, String>)>>>>,
@@ -246,6 +266,9 @@ struct Controls {
     install: HWND,
     restore: HWND,
     translation_status: HWND,
+    log_view: HWND,
+    copy_logs: HWND,
+    open_logs: HWND,
     launch: HWND,
     status: HWND,
 }
@@ -276,6 +299,8 @@ impl App {
             log_problem: None,
             patch: PatchWatcher::default(),
             last_readiness: None,
+            log_seq: 0,
+            log_lines: Vec::new(),
             busy: None,
             pending: None,
             pending_check: None,
@@ -533,11 +558,60 @@ impl App {
                 static_style(),
                 layout.status,
             );
+            self.controls.log_view = create_control(
+                parent,
+                instance,
+                ID_LOG_VIEW,
+                "EDIT",
+                "",
+                log_style(),
+                layout.log_view,
+            );
+            SendMessageW(self.controls.log_view, EM_SETLIMITTEXT, 0, 0);
+            self.controls.copy_logs = create_control(
+                parent,
+                instance,
+                ID_COPY_LOGS,
+                "BUTTON",
+                "Copy Logs",
+                button_style(),
+                layout.copy_logs,
+            );
+            self.controls.open_logs = create_control(
+                parent,
+                instance,
+                ID_OPEN_LOGS,
+                "BUTTON",
+                "Open Logs Folder",
+                button_style(),
+                layout.open_logs,
+            );
             self.order_controls();
             self.apply_fonts();
             self.refresh_controls();
+            SetTimer(window, LOG_TIMER, LOG_TIMER_MS, None);
         }
         self.start_patch_check();
+        self.start_log_burst();
+    }
+
+    /// Emit a synthetic burst for the window's log test, when requested.
+    fn start_log_burst(&self) {
+        let Ok(count) = std::env::var("PROMILIAEN_GUI_LOG_BURST") else {
+            return;
+        };
+        let Ok(count) = count.trim().parse::<usize>() else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        std::thread::spawn(move || {
+            for index in 0..count {
+                diag::info("test", "burst", &format!("e{index}"));
+            }
+            diag::failure("test", "burst", "final synthetic error");
+        });
     }
 
     /// Put the controls in reading order from top to bottom in the Z order.
@@ -547,6 +621,9 @@ impl App {
     fn order_controls(&self) {
         let reading_order = [
             self.controls.launch,
+            self.controls.open_logs,
+            self.controls.copy_logs,
+            self.controls.log_view,
             self.controls.status,
             self.controls.restore,
             self.controls.install,
@@ -599,6 +676,9 @@ impl App {
             (self.controls.install_note, self.body_font),
             (self.controls.install, self.body_font),
             (self.controls.restore, self.body_font),
+            (self.controls.log_view, self.body_font),
+            (self.controls.copy_logs, self.body_font),
+            (self.controls.open_logs, self.body_font),
             (self.controls.launch, self.body_font),
             (self.controls.status, self.body_font),
         ];
@@ -1091,6 +1171,115 @@ impl App {
         }
     }
 
+    /// Append new session events to the bounded log view.
+    fn pump_log(&mut self) {
+        let Some(batch) = diag::tail_after(self.log_seq) else {
+            return;
+        };
+        if batch.lines.is_empty() && !batch.dropped {
+            return;
+        }
+        self.log_seq = batch.next;
+        if batch.dropped {
+            // The view missed events that the in-memory tail has already
+            // rotated out; continue from the retained lines.
+            self.log_lines.clear();
+        }
+        self.log_lines.extend(batch.lines);
+        let excess = self.log_lines.len().saturating_sub(MAX_LOG_LINES);
+        if excess > 0 {
+            self.log_lines.drain(..excess);
+        }
+        self.render_log();
+    }
+
+    /// Replace the read-only view, keeping the reader's place if they scrolled
+    /// up and following the end when they are at the bottom.
+    fn render_log(&mut self) {
+        let control = self.controls.log_view;
+        if control.is_null() {
+            return;
+        }
+        let at_bottom = scroll_at_bottom(control);
+        let first = unsafe { SendMessageW(control, EM_GETFIRSTVISIBLELINE, 0, 0) } as i32;
+        let text = self.log_lines.join("\r\n");
+        unsafe {
+            set_text(control, &text);
+            if at_bottom {
+                let length = SendMessageW(control, WM_GETTEXTLENGTH, 0, 0) as usize;
+                SendMessageW(control, EM_SETSEL, length, length as isize);
+                SendMessageW(control, EM_SCROLLCARET, 0, 0);
+            } else {
+                let lines = SendMessageW(control, EM_GETLINECOUNT, 0, 0) as i32;
+                let target = first.clamp(0, lines.saturating_sub(1));
+                SendMessageW(control, EM_LINESCROLL, 0, target as isize);
+            }
+        }
+    }
+
+    /// Copy the whole saved session log, not just the retained view.
+    fn copy_logs(&mut self) {
+        let Some(path) = diag::session_path() else {
+            self.last_message =
+                Some("No session log is open, so there is nothing to copy.".to_owned());
+            self.refresh_controls();
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match copy_text(self.window, &text) {
+                Ok(()) => {
+                    self.last_message = Some(format!(
+                        "Copied {} bytes from {}.",
+                        text.len(),
+                        path.display()
+                    ));
+                }
+                Err(error) => {
+                    self.last_message = Some(format!("The log could not be copied: {error}"));
+                }
+            },
+            Err(error) => {
+                self.last_message = Some(format!("{} could not be read: {error}", path.display()));
+            }
+        }
+        self.refresh_controls();
+    }
+
+    /// Open the folder that holds this session's log.
+    fn open_logs_folder(&mut self) {
+        let directory = diag::session_path()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .or_else(|| diag::logs_dir(&ProcessEnvironment).ok());
+        let Some(directory) = directory else {
+            self.last_message = Some("The log folder could not be resolved.".to_owned());
+            self.refresh_controls();
+            return;
+        };
+        let _ = std::fs::create_dir_all(&directory);
+        let operation = wide("open");
+        let path = wide_path(&directory);
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = result as isize;
+        if code > 32 {
+            self.last_message = Some(format!("Opened {} in File Explorer.", directory.display()));
+        } else {
+            self.last_message = Some(format!(
+                "File Explorer could not open {} (error {code}).",
+                directory.display()
+            ));
+        }
+        self.refresh_controls();
+    }
+
     /// Re-read the selected catalog immediately before writing, so a CSV that
     /// was edited to blank translations after selection cannot be installed.
     fn begin_install(&mut self) {
@@ -1171,6 +1360,8 @@ impl App {
             }
             ID_INSTALL => self.begin_install(),
             ID_RESTORE => self.start_task(TaskKind::Restore, None),
+            ID_COPY_LOGS => self.copy_logs(),
+            ID_OPEN_LOGS => self.open_logs_folder(),
             ID_LAUNCH => self.launch_game(),
             _ => {}
         }
@@ -1226,6 +1417,9 @@ impl App {
             (self.controls.install_note, layout.install_note),
             (self.controls.install, layout.install),
             (self.controls.restore, layout.restore),
+            (self.controls.log_view, layout.log_view),
+            (self.controls.copy_logs, layout.copy_logs),
+            (self.controls.open_logs, layout.open_logs),
             (self.controls.launch, layout.launch),
             (self.controls.status, layout.status),
         ];
@@ -1586,11 +1780,19 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
+            WM_TIMER => {
+                let app = app_pointer(window);
+                if !app.is_null() && wparam == LOG_TIMER {
+                    (*app).pump_log();
+                }
+                0
+            }
             WM_CLOSE => {
                 DestroyWindow(window);
                 0
             }
             WM_DESTROY => {
+                KillTimer(window, LOG_TIMER);
                 PostQuitMessage(0);
                 0
             }
@@ -1675,6 +1877,89 @@ fn edit_style() -> WINDOW_STYLE {
 
 fn button_style() -> WINDOW_STYLE {
     WS_CHILD | WS_VISIBLE | WS_TABSTOP
+}
+
+fn log_style() -> WINDOW_STYLE {
+    WS_CHILD
+        | WS_VISIBLE
+        | WS_TABSTOP
+        | WS_BORDER
+        | WS_VSCROLL
+        | (ES_MULTILINE as u32)
+        | (ES_READONLY as u32)
+        | (ES_AUTOVSCROLL as u32)
+}
+
+/// Whether the log view is scrolled to its end.
+fn scroll_at_bottom(control: HWND) -> bool {
+    let mut info = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        nMin: 0,
+        nMax: 0,
+        nPage: 0,
+        nPos: 0,
+        nTrackPos: 0,
+    };
+    if unsafe { GetScrollInfo(control, SB_VERT, &mut info) } == 0 {
+        return true;
+    }
+    info.nPos + info.nPage as i32 >= info.nMax
+}
+
+/// Put `text` on the clipboard as a Unicode string.
+fn copy_text(owner: HWND, text: &str) -> Result<(), String> {
+    let units = text
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    unsafe {
+        if OpenClipboard(owner) == 0 {
+            return Err(format!(
+                "the clipboard could not be opened (error {})",
+                GetLastError()
+            ));
+        }
+        let result = copy_text_locked(&units);
+        CloseClipboard();
+        result
+    }
+}
+
+unsafe fn copy_text_locked(units: &[u16]) -> Result<(), String> {
+    unsafe {
+        if EmptyClipboard() == 0 {
+            return Err(format!(
+                "the clipboard could not be emptied (error {})",
+                GetLastError()
+            ));
+        }
+        let handle = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+        if handle.is_null() {
+            return Err(format!(
+                "clipboard memory could not be allocated (error {})",
+                GetLastError()
+            ));
+        }
+        let pointer = GlobalLock(handle);
+        if pointer.is_null() {
+            GlobalFree(handle);
+            return Err(format!(
+                "clipboard memory could not be locked (error {})",
+                GetLastError()
+            ));
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), pointer as *mut u16, units.len());
+        GlobalUnlock(handle);
+        if SetClipboardData(CF_UNICODETEXT, handle).is_null() {
+            GlobalFree(handle);
+            return Err(format!(
+                "the clipboard rejected the text (error {})",
+                GetLastError()
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
