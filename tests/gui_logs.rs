@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-use windows_sys::Win32::UI::Controls::{EM_GETLINECOUNT, EM_LINESCROLL};
+use windows_sys::Win32::UI::Controls::{EM_GETLINECOUNT, EM_LINEINDEX, EM_LINESCROLL};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetScrollInfo, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SendMessageW,
 };
@@ -131,6 +131,28 @@ fn settings_with_game(game: &Path) -> (TempDir, PathBuf) {
 }
 
 #[test]
+fn readiness_is_visible_and_saved_in_the_log() {
+    let temp = TempDir::new().expect("temp directory");
+    let settings_path = temp.path().join("settings.json");
+    let state = temp.path().join("state");
+    let mut session = ui::launch(&settings_path, Some(&state), None);
+    let window = ui::wait_for_window(session.id(), Duration::from_secs(15))
+        .expect("the GUI did not open a window");
+    ui::wait_until(
+        "the readiness message in the log",
+        Duration::from_secs(15),
+        || log_text(window).contains("Choose a valid game folder first."),
+    );
+    let files = fs::read_dir(state.join("logs")).expect("logs folder");
+    let contents = files
+        .filter_map(Result::ok)
+        .find_map(|entry| fs::read_to_string(entry.path()).ok())
+        .expect("session log");
+    assert!(contents.contains("Choose a valid game folder first."));
+    ui::close_and_wait(&mut session, window);
+}
+
+#[test]
 fn a_large_burst_keeps_the_view_bounded_and_copy_gets_the_saved_log() {
     let temp = TempDir::new().expect("temp directory");
     let game = common::build_synthetic_game(&temp.path().join("Game"));
@@ -181,8 +203,9 @@ fn a_large_burst_keeps_the_view_bounded_and_copy_gets_the_saved_log() {
     let log = ui::control(window, ID_LOG_VIEW).expect("log view");
     assert!(
         at_bottom(log) && first_visible(log) > 0,
-        "the view follows the newest events (first={})",
-        first_visible(log)
+        "the view follows the newest events (first={}, scroll={:?})",
+        first_visible(log),
+        scroll_state(log)
     );
 
     // Copy while the window is still working with the burst.
@@ -193,6 +216,11 @@ fn a_large_burst_keeps_the_view_bounded_and_copy_gets_the_saved_log() {
     ui::wait_until("the copy to report", Duration::from_secs(30), || {
         control_text(window, ID_STATUS).contains("Copied")
     });
+    ui::wait_until(
+        "the copy result in the log",
+        Duration::from_secs(15),
+        || log_text(window).contains("Copied"),
+    );
     let copied = read_clipboard().expect("the clipboard contains the log");
     assert!(
         copied.lines().any(|line| line.ends_with("test burst: e0")),
@@ -274,6 +302,11 @@ fn open_logs_folder_reports_the_session_folder() {
     ui::wait_until("the folder message", Duration::from_secs(15), || {
         control_text(window, ID_STATUS).contains("Opened")
     });
+    ui::wait_until(
+        "the folder message in the log",
+        Duration::from_secs(15),
+        || log_text(window).contains("Opened"),
+    );
     let logs = state.join("logs");
     assert!(
         control_text(window, ID_STATUS).contains(&logs.display().to_string()),
@@ -285,7 +318,16 @@ fn open_logs_folder_reports_the_session_folder() {
 }
 
 #[test]
-fn scrolling_up_preserves_the_position_and_the_bottom_follows() {
+fn scrolling_up_preserves_the_visible_event_and_the_bottom_follows() {
+    check_log_anchor("600", false);
+}
+
+#[test]
+fn trimming_preserves_the_visible_event_and_the_bottom_follows() {
+    check_log_anchor("1800", true);
+}
+
+fn check_log_anchor(burst: &str, trims: bool) {
     let temp = TempDir::new().expect("temp directory");
     let game = common::build_synthetic_game(&temp.path().join("Game"));
     let (settings_temp, settings_path) = settings_with_game(&game);
@@ -299,14 +341,14 @@ fn scrolling_up_preserves_the_position_and_the_bottom_follows() {
         Some(&state),
         None,
         &[],
-        &[("PROMILIAEN_GUI_LOG_BURST", "600")],
+        &[("PROMILIAEN_GUI_LOG_BURST", burst)],
     );
     let window = ui::wait_for_window(session.id(), Duration::from_secs(15))
         .expect("the GUI did not open a window");
     ui::wait_for_control(window, ID_OPEN_LOGS, Duration::from_secs(15))
         .expect("the log view was created");
     ui::wait_until("the burst lines", Duration::from_secs(30), || {
-        log_text(window).lines().count() > 100
+        log_text(window).contains("final synthetic error")
     });
     let log = ui::control(window, ID_LOG_VIEW).expect("log view");
 
@@ -320,27 +362,54 @@ fn scrolling_up_preserves_the_position_and_the_bottom_follows() {
     scroll_to_top(log);
     assert_eq!(first_visible(log), 0, "the view is scrolled to the top");
 
+    // The cached executable disappears after validation. Each subsequent
+    // click adds events without asking Windows to run a synthetic binary.
+    fs::remove_file(game.join("AzurPromiliaJP.exe")).expect("remove synthetic executable");
+    unsafe {
+        SendMessageW(log, EM_LINESCROLL, 0, 100);
+    }
+    let visible_event = || {
+        let index = unsafe { SendMessageW(log, EM_LINEINDEX, first_visible(log) as usize, 0) };
+        let units: Vec<_> = log_text(window)
+            .encode_utf16()
+            .skip(index as usize)
+            .collect();
+        String::from_utf16_lossy(&units)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let anchor = visible_event();
+    assert!(anchor.contains("test burst: e"), "{anchor}");
     ui::click(ui::control(window, ID_LAUNCH).expect("launch button"));
-    ui::wait_until("the launch error", Duration::from_secs(15), || {
-        control_text(window, ID_STATUS).contains("could not be started")
-    });
-    std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(
-        first_visible(log),
-        0,
-        "new events do not move a reader who scrolled up"
+    ui::wait_until(
+        "the launch failure to reach the view",
+        Duration::from_secs(15),
+        || log_text(window).contains("launch failed"),
     );
+    assert_eq!(
+        visible_event(),
+        anchor,
+        "trimming retains the numbered entry in view"
+    );
+    if trims {
+        assert!(
+            first_visible(log) < 100,
+            "the retained entry moved toward the start"
+        );
+    } else {
+        assert_eq!(first_visible(log), 100);
+    }
 
     scroll_to_bottom(log);
     assert!(at_bottom(log), "the view is scrolled to the end again");
     ui::click(ui::control(window, ID_LAUNCH).expect("launch button"));
-    std::thread::sleep(Duration::from_millis(500));
-    let (position, page, maximum) = scroll_state(log);
-    assert!(
-        at_bottom(log),
-        "a reader at the bottom follows the new events (pos={position}, page={page}, max={maximum}, first={}, lines={})",
-        first_visible(log),
-        log_text(window).lines().count()
+    ui::wait_until(
+        "the second failure to reach the view",
+        Duration::from_secs(15),
+        || log_text(window).matches("launch failed").count() == 2,
     );
+    assert!(at_bottom(log), "following resumes on return to the bottom");
     ui::close_and_wait(&mut session, window);
 }

@@ -164,8 +164,8 @@ fn install_follows_the_translated_row_count() {
         !enabled(window, ID_INSTALL) && control_text(window, ID_INSTALL_NOTE) == NO_TRANSLATIONS
     });
     assert!(
-        control_text(window, ID_STATUS).contains(NO_TRANSLATIONS),
-        "the status explains the block: {}",
+        !control_text(window, ID_STATUS).contains(NO_TRANSLATIONS),
+        "the status must not repeat the install note: {}",
         control_text(window, ID_STATUS)
     );
     assert!(enabled(window, ID_EXTRACT), "extract keeps working");
@@ -184,7 +184,7 @@ fn install_follows_the_translated_row_count() {
     write_rows(&catalog_path, &untranslated_rows());
     ui::click(ui::control(window, ID_INSTALL).expect("install button"));
     ui::wait_until("the edit to be detected", Duration::from_secs(15), || {
-        control_text(window, ID_STATUS).contains(NO_TRANSLATIONS) && !enabled(window, ID_INSTALL)
+        control_text(window, ID_INSTALL_NOTE) == NO_TRANSLATIONS && !enabled(window, ID_INSTALL)
     });
     assert_eq!(snapshot(&game), original, "the game was not changed");
     assert!(

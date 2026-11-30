@@ -8,6 +8,8 @@
 
 mod common;
 
+use common::gui::wait_for_window;
+
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -35,9 +37,9 @@ fn versioned_title() -> String {
 }
 
 #[test]
-fn the_layout_fits_at_100_and_150_percent() {
+fn the_layout_fits_at_100_125_and_150_percent() {
     let mut checked = Vec::new();
-    for scale in [1.0_f64, 1.5] {
+    for scale in [1.0_f64, 1.25, 1.5] {
         let report = gui::self_check(Some(scale)).expect("build the hidden window");
         assert_eq!(report.title, versioned_title());
         assert_eq!(
@@ -50,8 +52,8 @@ fn the_layout_fits_at_100_and_150_percent() {
             "every control fits at {scale}: {:?}",
             report.controls
         );
-        let expected_width = (560.0 * scale).round() as i32;
-        let expected_height = (432.0 * scale).round() as i32;
+        let expected_width = (740.0 * scale).round() as i32;
+        let expected_height = (492.0 * scale).round() as i32;
         assert!(
             report.client_width >= expected_width,
             "client {} is narrower than {expected_width} at {scale}",
@@ -75,7 +77,7 @@ fn the_layout_fits_at_100_and_150_percent() {
         );
         checked.push(scale);
     }
-    assert_eq!(checked, vec![1.0, 1.5]);
+    assert_eq!(checked, vec![1.0, 1.25, 1.5]);
 }
 
 #[test]
@@ -375,52 +377,16 @@ impl Drop for Session {
 fn launch(settings_path: &Path) -> Session {
     let child = Command::new(env!("CARGO_BIN_EXE_PromiliaEN-GUI"))
         .env("PROMILIAEN_SETTINGS_PATH", settings_path)
+        .env(
+            "PROMILIAEN_STATE_DIR",
+            settings_path.with_extension("state"),
+        )
         .env("PROMILIAEN_GUI_SCALE", "1.0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("start the GUI binary");
     Session { child }
-}
-
-fn wait_for_window(pid: u32, timeout: Duration) -> Option<HWND> {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if let Some(window) = find_process_window(pid) {
-            sleep(Duration::from_millis(150));
-            return Some(window);
-        }
-        sleep(Duration::from_millis(100));
-    }
-    None
-}
-
-struct Search {
-    pid: u32,
-    found: HWND,
-}
-
-fn find_process_window(pid: u32) -> Option<HWND> {
-    unsafe extern "system" fn callback(window: HWND, lparam: LPARAM) -> i32 {
-        unsafe {
-            let search = &mut *(lparam as *mut Search);
-            let mut owner = 0u32;
-            GetWindowThreadProcessId(window, &mut owner);
-            if owner == search.pid && search.found.is_null() {
-                search.found = window;
-                return 0;
-            }
-            1
-        }
-    }
-    let mut search = Search {
-        pid,
-        found: std::ptr::null_mut(),
-    };
-    unsafe {
-        EnumWindows(Some(callback), &mut search as *mut Search as LPARAM);
-    }
-    (!search.found.is_null()).then_some(search.found)
 }
 
 fn window_text(window: HWND) -> String {

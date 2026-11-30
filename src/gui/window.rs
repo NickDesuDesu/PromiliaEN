@@ -22,9 +22,10 @@ use windows_sys::Win32::Foundation::{
     GetLastError, GlobalFree, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetSysColor, GetSysColorBrush, HFONT, OUT_DEFAULT_PRECIS,
-    SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW, DC_BRUSH, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetStockObject, GetSysColorBrush, HFONT,
+    InvalidateRect, OPAQUE, OUT_DEFAULT_PRECIS, SetBkColor, SetBkMode, SetDCBrushColor,
+    SetTextColor, UpdateWindow,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::DataExchange::{
@@ -32,14 +33,14 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
+use windows_sys::Win32::System::SystemServices::{SS_CENTER, SS_CENTERIMAGE, SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_LINESCROLL, EM_SCROLLCARET, EM_SETLIMITTEXT,
-    EM_SETSEL,
+    EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINEFROMCHAR, EM_LINEINDEX, EM_LINESCROLL,
+    EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
@@ -62,8 +63,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetClassLongPtrW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     SystemParametersInfoW, TranslateMessage, UnregisterClassW, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
     WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_GETICON, WM_GETTEXTLENGTH,
-    WM_KEYDOWN, WM_NCCREATE, WM_SETFONT, WM_SETICON, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_KEYDOWN, WM_NCCREATE, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_TIMER, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use crate::config::ProcessEnvironment;
@@ -98,6 +100,7 @@ const ID_INSTALL: i32 = 132;
 const ID_RESTORE: i32 = 133;
 const ID_TRANSLATION_STATUS: i32 = 134;
 const ID_LAUNCH: i32 = 141;
+const ID_LAUNCH_STATUS: i32 = 142;
 const ID_LOG_VIEW: i32 = 151;
 const ID_COPY_LOGS: i32 = 152;
 const ID_OPEN_LOGS: i32 = 153;
@@ -106,9 +109,10 @@ const WM_APP_TASK_DONE: u32 = 0x8000 + 1;
 const WM_APP_CHECK_DONE: u32 = 0x8000 + 2;
 const LOG_TIMER: usize = 1;
 const LOG_TIMER_MS: u32 = 150;
-const MAX_LOG_LINES: usize = 1_000;
 const CF_UNICODETEXT: u32 = 13;
 
+const SECTION_BLUE: u32 = 0x00ffedda; // RGB(218, 237, 255)
+const BODY_INK: u32 = 0x00452e19; // RGB(25, 46, 69)
 const NOTE_COLOR: u32 = 164; // RGB(164, 0, 0), dark red.
 
 /// Start the desktop app and run its message loop.
@@ -130,7 +134,7 @@ pub fn run() -> Result<ExitCode, String> {
         app.log_problem = Some(error);
     }
     app.prepare();
-    create_window(&mut app, true)?;
+    create_window(&mut app)?;
     app.show();
     let code = message_loop(&app)?;
     app.cleanup();
@@ -157,7 +161,7 @@ pub fn self_check(scale: Option<f64>) -> Result<SelfCheck, String> {
         Some(scale.unwrap_or_else(app_scale)),
     ));
     app.prepare();
-    create_window(&mut app, false)?;
+    create_window(&mut app)?;
     app.fit();
     let report = app.describe_window();
     unsafe {
@@ -192,6 +196,8 @@ struct App {
     scale: f64,
     body_font: HFONT,
     heading_font: HFONT,
+    log_font: HFONT,
+    last_translation_status: String,
     icon: Option<HICON>,
     game: Option<GameFolder>,
     catalog: Option<CatalogFile>,
@@ -270,6 +276,7 @@ struct Controls {
     copy_logs: HWND,
     open_logs: HWND,
     launch: HWND,
+    launch_status: HWND,
     status: HWND,
 }
 
@@ -289,6 +296,8 @@ impl App {
             scale: forced_scale.unwrap_or(1.0),
             body_font: std::ptr::null_mut(),
             heading_font: std::ptr::null_mut(),
+            log_font: std::ptr::null_mut(),
+            last_translation_status: String::new(),
             icon: None,
             game: None,
             catalog: None,
@@ -331,6 +340,12 @@ impl App {
                 DeleteObject(self.heading_font as *mut c_void);
             }
         }
+        if !self.log_font.is_null() {
+            unsafe {
+                DeleteObject(self.log_font as *mut c_void);
+            }
+        }
+        self.log_font = make_font(self.scale * (10.5 / BODY_POINT_SIZE), FW_NORMAL);
         self.body_font = make_font(self.scale, FW_NORMAL);
         self.heading_font = make_font(self.scale, FW_SEMIBOLD);
     }
@@ -349,6 +364,10 @@ impl App {
                 DeleteObject(self.heading_font as *mut c_void);
                 self.heading_font = std::ptr::null_mut();
             }
+            if !self.log_font.is_null() {
+                DeleteObject(self.log_font as *mut c_void);
+                self.log_font = std::ptr::null_mut();
+            }
         }
     }
 
@@ -363,6 +382,34 @@ impl App {
     /// Size the window so its client area matches the logical layout.
     fn fit(&mut self) {
         unsafe {
+            let mut work = RECT::default();
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut c_void, 0);
+            let work_width = work.right - work.left;
+            let work_height = work.bottom - work.top;
+            if self.forced_scale.is_none() {
+                let mut outer = RECT {
+                    left: 0,
+                    top: 0,
+                    right: (CLIENT_WIDTH as f64 * self.scale).round() as i32,
+                    bottom: (CLIENT_HEIGHT as f64 * self.scale).round() as i32,
+                };
+                AdjustWindowRectExForDpi(
+                    &mut outer,
+                    window_style(),
+                    0,
+                    0,
+                    (self.scale * 96.0).round() as u32,
+                );
+                let ratio = (work_width as f64 / (outer.right - outer.left) as f64)
+                    .min(work_height as f64 / (outer.bottom - outer.top) as f64)
+                    .min(1.0);
+                if ratio < 1.0 {
+                    self.scale *= ratio * 0.99;
+                    self.create_fonts();
+                    self.apply_fonts();
+                    self.relayout();
+                }
+            }
             let (width, height) = Layout::client_size(self.scale);
             let mut rect = RECT {
                 left: 0,
@@ -374,10 +421,6 @@ impl App {
             AdjustWindowRectExForDpi(&mut rect, style, 0, 0, (self.scale * 96.0).round() as u32);
             let outer_width = rect.right - rect.left;
             let outer_height = rect.bottom - rect.top;
-            let mut work = RECT::default();
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut c_void, 0);
-            let work_width = work.right - work.left;
-            let work_height = work.bottom - work.top;
             let x = work.left + ((work_width - outer_width) / 2).max(0);
             let y = work.top + ((work_height - outer_height) / 2).max(0);
             SetWindowPos(
@@ -510,7 +553,7 @@ impl App {
                 ID_INSTALL_NOTE,
                 "STATIC",
                 "Close the game and launcher before installing.",
-                static_style(),
+                static_style() & !WS_VISIBLE,
                 layout.install_note,
             );
             self.controls.translation_status = create_control(
@@ -519,7 +562,7 @@ impl App {
                 ID_TRANSLATION_STATUS,
                 "STATIC",
                 "",
-                static_style(),
+                static_style() & !WS_VISIBLE,
                 layout.translation_status,
             );
             self.controls.install = create_control(
@@ -540,6 +583,15 @@ impl App {
                 button_style(),
                 layout.restore,
             );
+            self.controls.launch_status = create_control(
+                parent,
+                instance,
+                ID_LAUNCH_STATUS,
+                "STATIC",
+                "",
+                WS_CHILD | WS_VISIBLE | SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX,
+                layout.launch_status,
+            );
             self.controls.launch = create_control(
                 parent,
                 instance,
@@ -553,9 +605,9 @@ impl App {
                 parent,
                 instance,
                 ID_STATUS,
-                "STATIC",
+                "EDIT",
                 "",
-                static_style(),
+                log_style() & !(WS_BORDER | WS_VISIBLE | WS_TABSTOP),
                 layout.status,
             );
             self.controls.log_view = create_control(
@@ -606,8 +658,16 @@ impl App {
         if count == 0 {
             return;
         }
+        // Optional pacing leaves time to exercise scrolling during a live burst.
+        let delay_ms = std::env::var("PROMILIAEN_GUI_LOG_BATCH_DELAY_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
         std::thread::spawn(move || {
             for index in 0..count {
+                if delay_ms > 0 && index > 0 && index % 64 == 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
                 diag::info("test", "burst", &format!("e{index}"));
             }
             diag::failure("test", "burst", "final synthetic error");
@@ -621,6 +681,7 @@ impl App {
     fn order_controls(&self) {
         let reading_order = [
             self.controls.launch,
+            self.controls.launch_status,
             self.controls.open_logs,
             self.controls.copy_logs,
             self.controls.log_view,
@@ -676,10 +737,11 @@ impl App {
             (self.controls.install_note, self.body_font),
             (self.controls.install, self.body_font),
             (self.controls.restore, self.body_font),
-            (self.controls.log_view, self.body_font),
+            (self.controls.log_view, self.log_font),
             (self.controls.copy_logs, self.body_font),
             (self.controls.open_logs, self.body_font),
             (self.controls.launch, self.body_font),
+            (self.controls.launch_status, self.heading_font),
             (self.controls.status, self.body_font),
         ];
         for (control, font) in fonts {
@@ -748,10 +810,10 @@ impl App {
     /// Text of the persistent Step 3 translation status.
     fn translation_status_text(&self) -> String {
         if self.game.is_none() {
-            return "Translation status: select a game folder in Step 1.".to_owned();
+            return String::new();
         }
-        if let Some(problem) = self.patch.problem() {
-            return format!("Translation status: the check failed: {problem}");
+        if self.patch.problem().is_some() {
+            return "Translation status: the patch check failed.".to_owned();
         }
         match self.patch.readiness() {
             PatchReadiness::Checking => {
@@ -761,8 +823,7 @@ impl App {
                 "Translation status: No PromiliaEN patch recorded".to_owned()
             }
             PatchReadiness::EmptyRecord => {
-                "Translation status: No PromiliaEN patch recorded. An empty record from an \
-                 earlier version will be cleared when you install."
+                "Translation status: No PromiliaEN patch recorded. Install will clear the empty record."
                     .to_owned()
             }
             PatchReadiness::Installed => match self.patch.status() {
@@ -775,8 +836,7 @@ impl App {
             },
             PatchReadiness::Interrupted => match self.patch.status() {
                 Some(status) => format!(
-                    "Translation status: Install interrupted ({} of {} files installed). Restore \
-                     the original files.",
+                    "Translation status: Install interrupted ({} of {} files installed).",
                     status.installed, status.files
                 ),
                 None => "Translation status: Install interrupted".to_owned(),
@@ -820,43 +880,12 @@ impl App {
         if let Some(problem) = &self.log_problem {
             lines.push(problem.clone());
         }
-        if lines.is_empty() {
-            match (&self.game, &self.catalog) {
-                (Some(game), Some(catalog)) => {
-                    lines.push(format!("{} {}", game.summary(), catalog.summary()));
-                    if catalog.translated == 0 {
-                        lines.push(validate::NO_TRANSLATIONS.to_owned());
-                    } else {
-                        match self.patch.readiness() {
-                            PatchReadiness::Installed => lines.push(
-                                "The game is already patched. Restore the original files to \
-                                 install again."
-                                    .to_owned(),
-                            ),
-                            PatchReadiness::Interrupted => lines.push(
-                                "An earlier install is incomplete. Restore the original files \
-                                 before installing again."
-                                    .to_owned(),
-                            ),
-                            _ => {
-                                lines.push("Game folder and translation CSV are ready.".to_owned())
-                            }
-                        }
-                    }
-                }
-                (Some(game), None) => {
-                    lines.push(game.summary());
-                    lines.push(
-                        "Extract a CSV, or choose your translation CSV in Step 2.".to_owned(),
-                    );
-                }
-                (None, Some(catalog)) => {
-                    lines.push(catalog.summary());
-                    lines.push("Choose your game folder in Step 1.".to_owned());
-                }
-                (None, None) => {
-                    lines.push("Choose the game folder and your translation CSV.".to_owned());
-                }
+        if let Some(game) = &self.game {
+            if !game.executable_found {
+                lines.push(format!(
+                    "{} was not found. Launch Game is unavailable.",
+                    validate::GAME_EXECUTABLE
+                ));
             }
         }
         lines.join("\r\n")
@@ -884,15 +913,37 @@ impl App {
             .game_problem
             .as_ref()
             .map(|problem| problem.short.clone())
+            .or_else(|| self.game.as_ref().map(|_| "Game folder ready.".to_owned()))
             .unwrap_or_default();
+        let readiness = self.readiness();
         let catalog_note = self
             .catalog_problem
             .as_ref()
             .map(|problem| problem.short.clone())
+            .or_else(|| {
+                self.catalog.as_ref().map(|catalog| {
+                    if readiness.install_note == validate::NO_TRANSLATIONS {
+                        format!(
+                            "{} {} loaded.",
+                            catalog.rows,
+                            if catalog.rows == 1 { "row" } else { "rows" }
+                        )
+                    } else {
+                        catalog.summary()
+                    }
+                })
+            })
             .unwrap_or_default();
-        let install_note = self.readiness().install_note;
+        let install_note = if self.game.is_some()
+            && self.catalog.is_some()
+            && self.patch.readiness() == PatchReadiness::Checking
+        {
+            ""
+        } else {
+            readiness.install_note
+        };
         let translation_status = self.translation_status_text();
-        self.status = self.describe_status();
+        let status = self.describe_status();
         unsafe {
             set_text(self.controls.game_path, &game_path);
             set_text(self.controls.game_note, &game_note);
@@ -900,7 +951,54 @@ impl App {
             set_text(self.controls.catalog_note, &catalog_note);
             set_text(self.controls.install_note, install_note);
             set_text(self.controls.translation_status, &translation_status);
-            set_text(self.controls.status, &self.status);
+            let patch_label = if self.game.is_none() {
+                "Select a game folder"
+            } else {
+                match self.patch.readiness() {
+                    PatchReadiness::Installed => "Patch installed",
+                    PatchReadiness::NoRecord | PatchReadiness::EmptyRecord => "Patch not installed",
+                    PatchReadiness::Checking => "Checking patch status...",
+                    _ => "Patch status needs attention",
+                }
+            };
+            set_text(self.controls.launch_status, patch_label);
+            InvalidateRect(self.controls.launch_status, std::ptr::null(), 1);
+            if status != self.status {
+                set_text(self.controls.status, &status);
+            }
+            if status != self.status && !status.is_empty() {
+                diag::info("window", "message", &status);
+            }
+            if translation_status != self.last_translation_status && !translation_status.is_empty()
+            {
+                diag::info("window", "patch", &translation_status);
+            }
+            if self.last_readiness != Some(readiness) && !install_note.is_empty() {
+                diag::info("window", "readiness", install_note);
+            }
+            self.last_translation_status = translation_status;
+            if self.log_problem.is_some() && !status.is_empty() {
+                let rect = Layout::for_scale(self.scale).log_view;
+                MoveWindow(
+                    self.controls.status,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    1,
+                );
+                ShowWindow(
+                    self.controls.log_view,
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
+                ShowWindow(self.controls.status, SW_SHOW);
+            } else {
+                ShowWindow(
+                    self.controls.status,
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
+            }
+            self.status = status;
         }
         self.refresh_enabled();
     }
@@ -1092,7 +1190,7 @@ impl App {
                 .is_none_or(|catalog| catalog.translated == 0)
         {
             diag::warn("task", "skip", "the catalog has 0 translated rows");
-            self.last_message = Some(validate::NO_TRANSLATIONS.to_owned());
+            self.last_message = None;
             self.refresh_controls();
             return;
         }
@@ -1180,40 +1278,62 @@ impl App {
             return;
         }
         self.log_seq = batch.next;
-        if batch.dropped {
-            // The view missed events that the in-memory tail has already
-            // rotated out; continue from the retained lines.
-            self.log_lines.clear();
-        }
+        let remove = if batch.dropped {
+            self.log_lines.len()
+        } else {
+            (self.log_lines.len() + batch.lines.len()).saturating_sub(diag::MAX_TAIL_LINES)
+        };
+        // EDIT positions count UTF-16 units, including each CRLF. A saved
+        // character position also identifies a wrapped line within an event.
+        let removed_units: usize = self
+            .log_lines
+            .drain(..remove)
+            .map(|line| line.encode_utf16().count() + 2)
+            .sum();
         self.log_lines.extend(batch.lines);
-        let excess = self.log_lines.len().saturating_sub(MAX_LOG_LINES);
-        if excess > 0 {
-            self.log_lines.drain(..excess);
-        }
-        self.render_log();
+        self.render_log(removed_units);
     }
 
-    /// Replace the read-only view, keeping the reader's place if they scrolled
-    /// up and following the end when they are at the bottom.
-    fn render_log(&mut self) {
+    fn render_log(&self, removed_units: usize) {
         let control = self.controls.log_view;
-        if control.is_null() {
-            return;
-        }
-        let at_bottom = scroll_at_bottom(control);
-        let first = unsafe { SendMessageW(control, EM_GETFIRSTVISIBLELINE, 0, 0) } as i32;
-        let text = self.log_lines.join("\r\n");
+        let at_bottom = unsafe { SendMessageW(control, WM_GETTEXTLENGTH, 0, 0) == 0 }
+            || scroll_at_bottom(control);
         unsafe {
-            set_text(control, &text);
+            let first = SendMessageW(control, EM_GETFIRSTVISIBLELINE, 0, 0);
+            let anchor = SendMessageW(control, EM_LINEINDEX, first as usize, 0) as usize;
+            let mut start = 0u32;
+            let mut end = 0u32;
+            SendMessageW(
+                control,
+                EM_GETSEL,
+                (&mut start) as *mut _ as usize,
+                (&mut end) as *mut _ as isize,
+            );
+            SendMessageW(control, WM_SETREDRAW, 0, 0);
+            set_text(control, &self.log_lines.join("\r\n"));
+            SendMessageW(control, WM_SETREDRAW, 1, 0);
             if at_bottom {
                 let length = SendMessageW(control, WM_GETTEXTLENGTH, 0, 0) as usize;
                 SendMessageW(control, EM_SETSEL, length, length as isize);
                 SendMessageW(control, EM_SCROLLCARET, 0, 0);
             } else {
-                let lines = SendMessageW(control, EM_GETLINECOUNT, 0, 0) as i32;
-                let target = first.clamp(0, lines.saturating_sub(1));
-                SendMessageW(control, EM_LINESCROLL, 0, target as isize);
+                SendMessageW(
+                    control,
+                    EM_SETSEL,
+                    (start as usize).saturating_sub(removed_units),
+                    (end as usize).saturating_sub(removed_units) as isize,
+                );
+                let line = SendMessageW(
+                    control,
+                    EM_LINEFROMCHAR,
+                    anchor.saturating_sub(removed_units),
+                    0,
+                );
+                let current = SendMessageW(control, EM_GETFIRSTVISIBLELINE, 0, 0);
+                SendMessageW(control, EM_LINESCROLL, 0, line - current);
             }
+
+            InvalidateRect(control, std::ptr::null(), 1);
         }
     }
 
@@ -1290,7 +1410,7 @@ impl App {
         self.refresh_controls();
         let readiness = self.readiness();
         if !readiness.install {
-            self.last_message = Some(readiness.install_note.to_owned());
+            self.last_message = None;
             self.refresh_controls();
             return;
         }
@@ -1421,6 +1541,7 @@ impl App {
             (self.controls.copy_logs, layout.copy_logs),
             (self.controls.open_logs, layout.open_logs),
             (self.controls.launch, layout.launch),
+            (self.controls.launch_status, layout.launch_status),
             (self.controls.status, layout.status),
         ];
         for (control, rect) in pairs {
@@ -1596,7 +1717,7 @@ impl fmt::Display for SelfCheck {
     }
 }
 
-fn create_window(app: &mut App, visible: bool) -> Result<(), String> {
+fn create_window(app: &mut App) -> Result<(), String> {
     let class_name = wide(WINDOW_CLASS);
     let title = wide(WINDOW_TITLE);
     unsafe {
@@ -1613,7 +1734,7 @@ fn create_window(app: &mut App, visible: bool) -> Result<(), String> {
             hInstance: instance,
             hIcon: app.icon.unwrap_or(std::ptr::null_mut()),
             hCursor: cursor,
-            hbrBackground: (15 + 1) as usize as *mut c_void,
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
             lpszMenuName: std::ptr::null(),
             lpszClassName: class_name.as_ptr(),
         };
@@ -1627,16 +1748,12 @@ fn create_window(app: &mut App, visible: bool) -> Result<(), String> {
                 ));
             }
         }
-        let mut style = window_style();
-        if visible {
-            style |= WS_VISIBLE;
-        }
         let app_pointer = app as *mut App as *const c_void;
         let window = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            style,
+            window_style(),
             64,
             64,
             CLIENT_WIDTH,
@@ -1731,22 +1848,35 @@ unsafe extern "system" fn window_proc(
             WM_CTLCOLORSTATIC => {
                 let control = lparam as HWND;
                 let app = app_pointer(window);
-                let mut problem = false;
-                if !app.is_null() {
-                    let id = GetDlgCtrlID(control);
-                    problem = (id == ID_GAME_NOTE && (*app).game_problem.is_some())
+                let id = GetDlgCtrlID(control);
+                let problem = !app.is_null()
+                    && ((id == ID_GAME_NOTE && (*app).game_problem.is_some())
                         || (id == ID_CATALOG_NOTE && (*app).catalog_problem.is_some())
                         || (id == ID_TRANSLATION_STATUS
                             && ((*app).patch.readiness().needs_attention()
-                                || (*app).patch.problem().is_some()));
-                }
-                SetBkMode(wparam as *mut c_void, TRANSPARENT as i32);
-                if problem {
-                    SetTextColor(wparam as *mut c_void, NOTE_COLOR);
+                                || (*app).patch.problem().is_some())));
+                let heading = matches!(
+                    id,
+                    ID_GAME_HEADING | ID_CATALOG_HEADING | ID_INSTALL_HEADING
+                );
+                let dc = wparam as *mut c_void;
+                let background = if heading { SECTION_BLUE } else { 0x00ffffff };
+                let color = if !app.is_null() && id == ID_LAUNCH_STATUS && (*app).game.is_some() {
+                    match (*app).patch.readiness() {
+                        PatchReadiness::Installed => 0x003b791b,
+                        PatchReadiness::NoRecord | PatchReadiness::EmptyRecord => NOTE_COLOR,
+                        _ => BODY_INK,
+                    }
+                } else if problem {
+                    NOTE_COLOR
                 } else {
-                    SetTextColor(wparam as *mut c_void, GetSysColor(8)); // COLOR_WINDOWTEXT
-                }
-                GetSysColorBrush(15) as LRESULT // COLOR_BTNFACE
+                    BODY_INK
+                };
+                SetTextColor(dc, color);
+                SetBkColor(dc, background);
+                SetBkMode(dc, OPAQUE as i32);
+                SetDCBrushColor(dc, background);
+                GetStockObject(DC_BRUSH) as LRESULT
             }
             WM_DPICHANGED => {
                 let app = app_pointer(window);
@@ -1868,7 +1998,7 @@ fn create_icon() -> Option<HICON> {
 }
 
 fn static_style() -> WINDOW_STYLE {
-    WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX
+    WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX | SS_CENTERIMAGE
 }
 
 fn edit_style() -> WINDOW_STYLE {
@@ -1904,7 +2034,7 @@ fn scroll_at_bottom(control: HWND) -> bool {
     if unsafe { GetScrollInfo(control, SB_VERT, &mut info) } == 0 {
         return true;
     }
-    info.nPos + info.nPage as i32 >= info.nMax
+    info.nPos >= info.nMax - info.nPage.saturating_sub(1) as i32
 }
 
 /// Put `text` on the clipboard as a Unicode string.

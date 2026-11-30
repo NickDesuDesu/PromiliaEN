@@ -72,12 +72,9 @@ const INSTALL_READY: &str = "Close the game and launcher before installing.";
 const INSTALL_NEEDS_GAME: &str = "Choose a valid game folder first.";
 const INSTALL_NEEDS_CATALOG: &str = "Choose a valid translation CSV first.";
 const INSTALL_CHECKING: &str = "Checking whether the game is already patched...";
-const INSTALL_ALREADY: &str =
-    "The game is already patched. Restore the original files to install again.";
-const INSTALL_INTERRUPTED: &str =
-    "An earlier install is incomplete. Restore the original files before installing again.";
-const INSTALL_ATTENTION: &str =
-    "The patch record needs attention. See the translation status below.";
+const INSTALL_ALREADY: &str = "Restore the original files before installing another translation.";
+const INSTALL_INTERRUPTED: &str = "Restore the original files before retrying the install.";
+const INSTALL_ATTENTION: &str = "Check the status details before installing again.";
 
 /// The patch state the window knows about, in display-independent form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

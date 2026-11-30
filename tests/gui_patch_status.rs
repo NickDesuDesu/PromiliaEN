@@ -161,6 +161,12 @@ fn a_reopened_window_shows_the_patch_without_a_csv() {
         !enabled(window, ID_INSTALL),
         "install is disabled for a patched game"
     );
+    assert_eq!(control_text(window, 142), "Patch installed");
+    let launch = ui::control(window, 141).expect("launch button");
+    let style =
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(launch, -16) };
+    assert_eq!(style & 15, 0, "the launch button uses the standard style");
+
     assert!(
         enabled(window, ID_RESTORE),
         "restore is available for the patch"
@@ -220,6 +226,7 @@ fn a_reopened_window_shows_the_patch_without_a_csv() {
     ui::wait_until("the restored status", Duration::from_secs(30), || {
         status(window).contains("No PromiliaEN patch recorded") && enabled(window, ID_INSTALL)
     });
+    assert_eq!(control_text(window, 142), "Patch not installed");
     assert!(!enabled(window, ID_RESTORE), "nothing is left to restore");
     ui::close_and_wait(&mut session, window);
 }
@@ -258,6 +265,7 @@ fn switching_folders_discards_a_stale_status() {
     );
     let window = ui::wait_for_window(session.id(), Duration::from_secs(15))
         .expect("the GUI did not open a window");
+    assert_eq!(control_text(window, 142), "Checking patch status...");
     assert!(
         status(window).contains("checking"),
         "the status check is visible: {}",
@@ -323,6 +331,7 @@ fn an_interrupted_install_is_shown_and_restorable() {
     ui::wait_until("the interrupted status", Duration::from_secs(30), || {
         status(window).contains("Install interrupted")
     });
+    assert_eq!(control_text(window, 142), "Patch status needs attention");
     assert!(!enabled(window, ID_INSTALL), "install is blocked");
     assert!(enabled(window, ID_RESTORE), "restore is offered");
 

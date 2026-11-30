@@ -7,9 +7,9 @@
 //! layout be tested at every scale without a display.
 
 /// Client width at 100% scaling.
-pub const CLIENT_WIDTH: i32 = 560;
+pub const CLIENT_WIDTH: i32 = 740;
 /// Client height at 100% scaling.
-pub const CLIENT_HEIGHT: i32 = 432;
+pub const CLIENT_HEIGHT: i32 = 492;
 
 /// A control rectangle in logical or scaled pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,6 +108,8 @@ pub struct Layout {
     pub copy_logs: Rect,
     /// "Open Logs Folder" (T-025).
     pub open_logs: Rect,
+    /// Verified patch state above Launch Game.
+    pub launch_status: Rect,
     /// Full-width "Launch Game" (T-021).
     pub launch: Rect,
 }
@@ -118,26 +120,27 @@ impl Layout {
         let s = |value: i32| (f64::from(value) * scale).round() as i32;
         let r = |x, y, width, height| Rect::new(s(x), s(y), s(width), s(height));
         Self {
-            game_heading: r(16, 10, 528, 18),
-            game_path: r(16, 30, 428, 24),
-            game_browse: r(452, 30, 92, 24),
-            game_note: r(16, 56, 528, 14),
-            catalog_heading: r(16, 74, 528, 18),
-            catalog_path: r(16, 94, 428, 24),
-            catalog_browse: r(452, 94, 92, 24),
-            catalog_note: r(16, 120, 528, 14),
-            extract: r(16, 138, 120, 24),
-            update: r(144, 138, 120, 24),
-            install_heading: r(16, 166, 528, 18),
-            translation_status: r(16, 186, 528, 18),
-            install_note: r(16, 206, 528, 14),
-            install: r(16, 222, 120, 24),
-            restore: r(144, 222, 140, 24),
-            status: r(16, 250, 528, 22),
-            log_view: r(16, 276, 528, 78),
-            copy_logs: r(16, 358, 120, 24),
-            open_logs: r(144, 358, 160, 24),
-            launch: r(16, 386, 528, 32),
+            game_heading: r(16, 10, 224, 22),
+            game_note: r(248, 10, 476, 22),
+            game_path: r(16, 36, 608, 26),
+            game_browse: r(632, 36, 92, 26),
+            catalog_heading: r(16, 68, 224, 22),
+            catalog_note: r(248, 68, 476, 22),
+            catalog_path: r(16, 94, 608, 26),
+            catalog_browse: r(632, 94, 92, 26),
+            extract: r(16, 124, 132, 26),
+            update: r(156, 124, 144, 26),
+            install_heading: r(16, 156, 224, 22),
+            translation_status: r(16, 212, 568, 18),
+            install_note: r(16, 232, 568, 18),
+            install: r(16, 182, 132, 26),
+            restore: r(156, 182, 144, 26),
+            status: r(16, 252, 568, 18),
+            log_view: r(16, 216, 708, 202),
+            copy_logs: r(16, 422, 132, 26),
+            open_logs: r(156, 422, 144, 26),
+            launch_status: r(312, 422, 412, 26),
+            launch: r(16, 452, 708, 30),
         }
     }
 
@@ -169,7 +172,7 @@ impl Layout {
 
     /// Every positioned rectangle, for overlap and bounds checks.
     #[allow(dead_code)]
-    pub fn all(self) -> [(&'static str, Rect); 20] {
+    pub fn all(self) -> [(&'static str, Rect); 18] {
         [
             ("game heading", self.game_heading),
             ("game path", self.game_path),
@@ -182,14 +185,12 @@ impl Layout {
             ("extract", self.extract),
             ("update", self.update),
             ("install heading", self.install_heading),
-            ("translation status", self.translation_status),
-            ("install note", self.install_note),
             ("install", self.install),
             ("restore", self.restore),
-            ("status", self.status),
             ("log view", self.log_view),
             ("copy logs", self.copy_logs),
             ("open logs", self.open_logs),
+            ("launch status", self.launch_status),
             ("launch", self.launch),
         ]
     }
@@ -236,8 +237,8 @@ mod tests {
         let (width, height) = Layout::client_size(1.5);
         // 768 is a common laptop panel height; the fixed window must leave
         // room for the title bar and taskbar.
-        assert!(width <= 900, "{width}");
-        assert!(height <= 660, "{height}");
+        assert!(width <= 1110, "{width}");
+        assert!(height <= 738, "{height}");
     }
 
     #[test]

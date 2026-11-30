@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BM_CLICK, EnumWindows, GetDlgItem, GetWindowThreadProcessId, IsWindow, PostMessageW,
-    SendMessageW, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH,
+    BM_CLICK, EnumWindows, GetDlgItem, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    PostMessageW, SendMessageW, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 
 pub const IDOK: usize = 1;
@@ -152,7 +152,7 @@ fn find_process_window(pid: u32, main: bool) -> Option<HWND> {
             let matches = if search.dialog {
                 name == "#32770"
             } else {
-                name != "#32770"
+                name == "PromiliaEN.MainWindow" && IsWindowVisible(window) != 0
             };
             if matches {
                 search.found = window;
