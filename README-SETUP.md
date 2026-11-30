@@ -130,7 +130,7 @@ Checking the game actually starts with the expected argument and displays the tr
 
 Both selections are saved in `%LOCALAPPDATA%\PromiliaEN\settings.json` as they change and revalidated on the next launch, so the app behaves the same when opened from Explorer or a terminal. Set `PROMILIAEN_SETTINGS_PATH` to use a different file. A missing or unreadable settings file starts with empty fields and a note instead of failing; cancelling a folder or file picker keeps the previous selection.
 
-`PromiliaEN-GUI.exe --self-check [--scale 1.5]` builds the window without showing it and prints the versioned title, icon size, tab order, and control rectangles. The smoke tests use it to check layout at 100% and 150% scaling. `PROMILIAEN_GUI_SCALE` forces a scale for manual screenshots, and `PROMILIAEN_GUI_SAVE_DIR` lets the automated workflow choose output files without the Windows shell save dialog; neither is needed for normal use.
+`PromiliaEN-GUI.exe --self-check [--scale 1.5]` builds the window without showing it and prints the versioned title, icon size, tab order, and control rectangles. The smoke tests use it to check layout at 100% and 150% scaling. `PROMILIAEN_GUI_SCALE` forces a scale for manual screenshots, `PROMILIAEN_GUI_SAVE_DIR` lets the automated workflow choose output files without the Windows shell save dialog, and `PROMILIAEN_GUI_OPEN_PATH` lets it select a translation CSV without the open dialog; none is needed for normal use.
 
 ## Reviewing changes
 

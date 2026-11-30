@@ -302,7 +302,12 @@ fn record_line(_record: &csv::StringRecord, index: usize) -> usize {
     index + 2
 }
 
-fn is_translated(source: &str, translation: &str) -> bool {
+/// Whether a translation counts as translated work.
+///
+/// A blank or whitespace-only cell is a placeholder, and a cell equal to the
+/// source is a copy, so neither counts. The GUI and the apply path share this
+/// rule so a catalog can never show translated rows that produce no patch.
+pub fn is_translated(source: &str, translation: &str) -> bool {
     !translation.trim().is_empty() && translation != source
 }
 
@@ -658,6 +663,15 @@ mod tests {
         assert_eq!(catalog.rows.len(), 4);
         assert_eq!(catalog.translated, 2);
         assert_eq!(catalog.rows[2].translation, "開始");
+    }
+
+    #[test]
+    fn blank_whitespace_and_source_copies_are_not_translations() {
+        assert!(!is_translated("設定", ""));
+        assert!(!is_translated("設定", " \t\r\n"));
+        assert!(!is_translated("設定", "設定"));
+        assert!(is_translated("設定", "設定 "));
+        assert!(is_translated("設定", "Settings"));
     }
 
     #[test]

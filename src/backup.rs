@@ -54,6 +54,9 @@ impl Backup {
     ///
     /// Refuses to reuse a directory that already contains a backup.
     pub fn create(directory: &Path, files: &[PathBuf]) -> Result<Self, BackupError> {
+        if files.is_empty() {
+            return Err(BackupError::NoTargets);
+        }
         if directory.join(MANIFEST).exists() {
             return Err(BackupError::AlreadyExists {
                 path: directory.join(MANIFEST),
@@ -278,6 +281,8 @@ pub enum BackupError {
     Io { path: PathBuf, source: io::Error },
     /// A backup already exists in the target directory.
     AlreadyExists { path: PathBuf },
+    /// No destination files were supplied, so no backup was created.
+    NoTargets,
     /// A destination path is not valid Unicode.
     InvalidPath { path: PathBuf },
     /// The same destination was listed twice.
@@ -303,6 +308,9 @@ impl fmt::Display for BackupError {
                 "{} already exists; a backup was not overwritten",
                 path.display()
             ),
+            Self::NoTargets => {
+                formatter.write_str("there are no files to back up; nothing was installed")
+            }
             Self::InvalidPath { path } => write!(
                 formatter,
                 "{} is not a valid Unicode path for a backup",
@@ -476,6 +484,17 @@ mod tests {
         let error = Backup::create(&backup_dir, &[destination]).expect_err("already backed up");
 
         assert!(matches!(error, BackupError::AlreadyExists { .. }));
+    }
+
+    #[test]
+    fn refuses_an_empty_target_list() {
+        let temp = TempDir::new().expect("temp directory");
+        let backup_dir = temp.path().join("backup");
+
+        let error = Backup::create(&backup_dir, &[]).expect_err("nothing to back up");
+
+        assert!(matches!(error, BackupError::NoTargets), "{error}");
+        assert!(!backup_dir.exists(), "no directory or manifest was created");
     }
 
     #[test]

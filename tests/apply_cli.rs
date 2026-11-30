@@ -32,6 +32,33 @@ fn success(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
 }
 
+fn failure(output: &Output) -> String {
+    assert!(
+        !output.status.success(),
+        "command unexpectedly succeeded: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
+}
+
+/// Every backup manifest under a state root, whichever installation owns it.
+fn backup_manifests(state: &Path) -> Vec<PathBuf> {
+    let mut manifests = Vec::new();
+    let Ok(entries) = fs::read_dir(state.join("installations")) else {
+        return manifests;
+    };
+    for entry in entries {
+        let manifest = entry
+            .expect("installation state entry")
+            .path()
+            .join("backup/manifest.json");
+        if manifest.is_file() {
+            manifests.push(manifest);
+        }
+    }
+    manifests
+}
+
 fn snapshot(root: &Path) -> HashMap<PathBuf, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, files: &mut HashMap<PathBuf, Vec<u8>>) {
         for entry in fs::read_dir(dir).expect("read directory") {
@@ -107,6 +134,36 @@ fn catalog_rows() -> Vec<Row> {
             &format!("startup:{}", common::STARTUP_ROWS[0].0),
             common::STARTUP_ROWS[0].1,
             "Start game",
+        ),
+    ]
+}
+
+/// The same rows a fresh extraction produces: every translation blank.
+fn untranslated_rows() -> Vec<Row> {
+    vec![
+        Row::new(
+            RowKind::Table,
+            "guide",
+            "1001",
+            "",
+            "guide:1001",
+            common::TABLE_SOURCES[0],
+        ),
+        Row::new(
+            RowKind::Table,
+            "guide",
+            "1002",
+            "",
+            "guide:1002",
+            common::TABLE_SOURCES[1],
+        ),
+        Row::new(
+            RowKind::Startup,
+            "builtInLangString",
+            common::STARTUP_ROWS[0].0,
+            "jp",
+            format!("startup:{}", common::STARTUP_ROWS[0].0),
+            common::STARTUP_ROWS[0].1,
         ),
     ]
 }
@@ -188,4 +245,96 @@ fn a_stale_catalog_row_stops_the_build() {
     let build_dir = temp.path().join("build");
     let error = apply::build(&game_root, &[row], None, &build_dir).expect_err("stale row");
     assert!(error.to_string().contains("no longer matches"), "{error}");
+}
+
+#[test]
+fn an_untranslated_catalog_is_refused_before_staging() {
+    let temp = TempDir::new().expect("temp directory");
+    let game_root = common::build_synthetic_game(&temp.path().join("Game"));
+    let original = snapshot(&game_root);
+    let state = temp.path().join("state");
+    let catalog_path = temp.path().join("catalog.csv");
+    fs::write(&catalog_path, catalog::render(&untranslated_rows())).expect("write catalog");
+
+    let stderr = failure(&run(
+        temp.path(),
+        &game_root,
+        &["apply", catalog_path.to_str().expect("catalog path")],
+    ));
+
+    assert!(stderr.contains("0 translated rows"), "{stderr}");
+    assert_eq!(snapshot(&game_root), original, "the game was not changed");
+    assert!(
+        backup_manifests(&state).is_empty(),
+        "no backup manifest was left behind"
+    );
+}
+
+#[test]
+fn a_catalog_edited_back_to_zero_is_refused() {
+    let temp = TempDir::new().expect("temp directory");
+    let game_root = common::build_synthetic_game(&temp.path().join("Game"));
+    let original = snapshot(&game_root);
+    let state = temp.path().join("state");
+    let catalog_path = temp.path().join("catalog.csv");
+    let mut rows = catalog_rows();
+    fs::write(&catalog_path, catalog::render(&rows)).expect("write translated catalog");
+    assert_eq!(
+        catalog::read_combined(&fs::read(&catalog_path).expect("read catalog"))
+            .expect("valid catalog")
+            .translated,
+        3
+    );
+    // An external editor blanks the translations after the file was loaded.
+    for row in &mut rows {
+        row.translation.clear();
+    }
+    fs::write(&catalog_path, catalog::render(&rows)).expect("write zero catalog");
+
+    let stderr = failure(&run(
+        temp.path(),
+        &game_root,
+        &["apply", catalog_path.to_str().expect("catalog path")],
+    ));
+
+    assert!(stderr.contains("0 translated rows"), "{stderr}");
+    assert_eq!(snapshot(&game_root), original, "the game was not changed");
+    assert!(
+        backup_manifests(&state).is_empty(),
+        "no backup manifest was left behind"
+    );
+}
+
+#[test]
+fn translated_rows_with_no_applicable_change_are_refused() {
+    let temp = TempDir::new().expect("temp directory");
+    let game_root = common::build_synthetic_game(&temp.path().join("Game"));
+    let original = snapshot(&game_root);
+    let state = temp.path().join("state");
+    let catalog_path = temp.path().join("catalog.csv");
+    // Shared-table rows are translated but this build has no writer for them,
+    // so there is nothing it can apply.
+    let mut row = Row::new(
+        RowKind::Shared,
+        "item",
+        "7",
+        "name",
+        "shared:item:7:name:1",
+        "回復薬",
+    );
+    row.translation = "Medicine".to_owned();
+    fs::write(&catalog_path, catalog::render(&[row])).expect("write catalog");
+
+    let stderr = failure(&run(
+        temp.path(),
+        &game_root,
+        &["apply", catalog_path.to_str().expect("catalog path")],
+    ));
+
+    assert!(stderr.contains("shared-row translations"), "{stderr}");
+    assert_eq!(snapshot(&game_root), original, "the game was not changed");
+    assert!(
+        backup_manifests(&state).is_empty(),
+        "no backup manifest was left behind"
+    );
 }

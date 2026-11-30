@@ -640,7 +640,9 @@ impl App {
             match (&self.game, &self.catalog) {
                 (Some(game), Some(catalog)) => {
                     lines.push(format!("{} {}", game.summary(), catalog.summary()));
-                    if self.backup.is_some() {
+                    if catalog.translated == 0 {
+                        lines.push(validate::NO_TRANSLATIONS.to_owned());
+                    } else if self.backup.is_some() {
                         lines
                             .push("A backup of the original files is ready to restore.".to_owned());
                     } else {
@@ -688,15 +690,7 @@ impl App {
             .as_ref()
             .map(|problem| problem.short.clone())
             .unwrap_or_default();
-        let install_note = if self.game.is_none() {
-            "Choose a valid game folder first."
-        } else if self.catalog.is_none() {
-            "Choose a valid translation CSV first."
-        } else if self.backup.is_some() {
-            "Original files are backed up. Restore them before installing again."
-        } else {
-            "Close the game and launcher before installing."
-        };
+        let install_note = self.readiness().install_note;
         self.status = self.describe_status();
         unsafe {
             set_text(self.controls.game_path, &game_path);
@@ -709,27 +703,27 @@ impl App {
         self.refresh_enabled();
     }
 
+    /// Action state for the current selections, including why Install is off.
+    fn readiness(&self) -> validate::Readiness {
+        validate::Readiness::compute(
+            self.game.as_ref(),
+            self.catalog.as_ref(),
+            self.backup.is_some(),
+            self.busy.is_some(),
+        )
+    }
+
     /// Enable only the actions that make sense for the current selections.
     fn refresh_enabled(&self) {
-        let busy = self.busy.is_some();
-        let game = self.game.is_some();
-        let catalog = self.catalog.is_some();
-        let backup = self.backup.is_some();
+        let readiness = self.readiness();
         unsafe {
-            EnableWindow(self.controls.extract, (!busy && game) as i32);
-            EnableWindow(self.controls.update, (!busy && game && catalog) as i32);
-            EnableWindow(
-                self.controls.install,
-                (!busy && game && catalog && !backup) as i32,
-            );
-            EnableWindow(self.controls.restore, (!busy && game && backup) as i32);
-            EnableWindow(self.controls.game_browse, (!busy) as i32);
-            EnableWindow(self.controls.catalog_browse, (!busy) as i32);
-            EnableWindow(
-                self.controls.launch,
-                (!busy && game && self.game.as_ref().is_some_and(|game| game.executable_found))
-                    as i32,
-            );
+            EnableWindow(self.controls.extract, readiness.extract as i32);
+            EnableWindow(self.controls.update, readiness.update as i32);
+            EnableWindow(self.controls.install, readiness.install as i32);
+            EnableWindow(self.controls.restore, readiness.restore as i32);
+            EnableWindow(self.controls.game_browse, (!self.busy.is_some()) as i32);
+            EnableWindow(self.controls.catalog_browse, (!self.busy.is_some()) as i32);
+            EnableWindow(self.controls.launch, readiness.launch as i32);
         }
     }
 
@@ -796,6 +790,16 @@ impl App {
             self.refresh_controls();
             return;
         }
+        if kind == TaskKind::Apply
+            && self
+                .catalog
+                .as_ref()
+                .is_none_or(|catalog| catalog.translated == 0)
+        {
+            self.last_message = Some(validate::NO_TRANSLATIONS.to_owned());
+            self.refresh_controls();
+            return;
+        }
         let window_address = self.window as isize;
         let pending = Arc::new(Mutex::new(None));
         self.pending = Some(Arc::clone(&pending));
@@ -840,6 +844,23 @@ impl App {
             self.refresh_validation();
         }
         self.refresh_controls();
+    }
+
+    /// Re-read the selected catalog immediately before writing, so a CSV that
+    /// was edited to blank translations after selection cannot be installed.
+    fn begin_install(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.refresh_validation();
+        self.refresh_controls();
+        let readiness = self.readiness();
+        if !readiness.install {
+            self.last_message = Some(readiness.install_note.to_owned());
+            self.refresh_controls();
+            return;
+        }
+        self.start_task(TaskKind::Apply, None);
     }
 
     /// Start the game's own launcher from the selected installation.
@@ -892,7 +913,7 @@ impl App {
                     self.start_task(TaskKind::Update, Some(path));
                 }
             }
-            ID_INSTALL => self.start_task(TaskKind::Apply, None),
+            ID_INSTALL => self.begin_install(),
             ID_RESTORE => self.start_task(TaskKind::Restore, None),
             ID_LAUNCH => self.launch_game(),
             _ => {}
@@ -1487,6 +1508,14 @@ fn pick_folder(owner: HWND) -> Option<PathBuf> {
 }
 
 fn pick_catalog(owner: HWND, initial: Option<&Path>) -> Option<PathBuf> {
+    // Automated tests choose their file without driving the shell open dialog,
+    // which has no scriptable file-name field on current Windows.
+    if let Ok(path) = std::env::var("PROMILIAEN_GUI_OPEN_PATH") {
+        let path = path.trim();
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
     let filter = wide_filter([
         ("Translation catalog (*.csv)", "*.csv"),
         ("All files (*.*)", "*.*"),

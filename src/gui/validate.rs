@@ -65,6 +65,69 @@ impl CatalogFile {
     }
 }
 
+/// Message shown in Step 3 when the catalog has no translated rows.
+pub const NO_TRANSLATIONS: &str = "0 translated rows. Add a translation or select another CSV.";
+
+const INSTALL_READY: &str = "Close the game and launcher before installing.";
+const INSTALL_NEEDS_GAME: &str = "Choose a valid game folder first.";
+const INSTALL_NEEDS_CATALOG: &str = "Choose a valid translation CSV first.";
+const INSTALL_BACKED_UP: &str =
+    "Original files are backed up. Restore them before installing again.";
+
+/// Which actions the current selections allow, and why Install is blocked.
+///
+/// The window uses this for its button state and its Step 3 note. Keeping the
+/// decision here means it can be tested without a display, and the translated
+/// row count is the same one the apply path enforces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Readiness {
+    /// Extract CSV is available.
+    pub extract: bool,
+    /// Update CSV is available.
+    pub update: bool,
+    /// Install Translation is available.
+    pub install: bool,
+    /// Restore Original Files is available.
+    pub restore: bool,
+    /// Launch Game is available.
+    pub launch: bool,
+    /// Reason Install is blocked, or a reminder when it is available.
+    pub install_note: &'static str,
+}
+
+impl Readiness {
+    /// Compute the action state. `busy` disables every action while a task runs.
+    pub fn compute(
+        game: Option<&GameFolder>,
+        catalog: Option<&CatalogFile>,
+        backup: bool,
+        busy: bool,
+    ) -> Self {
+        let has_game = game.is_some();
+        let has_catalog = catalog.is_some();
+        let translated = catalog.is_some_and(|catalog| catalog.translated > 0);
+        let (install_ready, install_note) = if !has_game {
+            (false, INSTALL_NEEDS_GAME)
+        } else if !has_catalog {
+            (false, INSTALL_NEEDS_CATALOG)
+        } else if !translated {
+            (false, NO_TRANSLATIONS)
+        } else if backup {
+            (false, INSTALL_BACKED_UP)
+        } else {
+            (true, INSTALL_READY)
+        };
+        Self {
+            extract: !busy && has_game,
+            update: !busy && has_game && has_catalog,
+            install: !busy && install_ready,
+            restore: !busy && has_game && backup,
+            launch: !busy && game.is_some_and(|game| game.executable_found),
+            install_note,
+        }
+    }
+}
+
 /// Why a selection is not usable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
@@ -250,5 +313,110 @@ mod tests {
             "{}",
             problem.short
         );
+    }
+
+    fn game(executable_found: bool) -> GameFolder {
+        GameFolder {
+            root: PathBuf::from("C:/Games/Azur Promilia JP"),
+            data_dir: PathBuf::from("C:/Games/Azur Promilia JP/AzurPromiliaJP_Data"),
+            executable: PathBuf::from("C:/Games/Azur Promilia JP/AzurPromiliaJP.exe"),
+            executable_found,
+        }
+    }
+
+    fn catalog(translated: usize) -> CatalogFile {
+        CatalogFile {
+            path: PathBuf::from("C:/catalogs/translation.csv"),
+            rows: 10,
+            translated,
+        }
+    }
+
+    #[test]
+    fn an_untranslated_catalog_blocks_install_and_keeps_extract_and_update() {
+        let game = game(true);
+        let catalog = catalog(0);
+
+        let readiness = Readiness::compute(Some(&game), Some(&catalog), false, false);
+
+        assert!(!readiness.install, "nothing to translate");
+        assert_eq!(readiness.install_note, NO_TRANSLATIONS);
+        assert!(readiness.extract, "extract needs only a game folder");
+        assert!(readiness.update, "update needs the selected CSV");
+        assert!(!readiness.restore, "there is no backup");
+        assert!(readiness.launch);
+    }
+
+    #[test]
+    fn only_nonblank_translations_that_differ_from_the_source_count() {
+        let temp = TempDir::new().expect("temp directory");
+        let path = temp.path().join("catalog.csv");
+        let source = "クエスト開始";
+        let hash = format!("{:x}", Sha256::digest(source.as_bytes()));
+        let rows = [
+            format!("\"table\",\"guide\",\"1\",\"\",\"guide:1\",\"{source}\",\"{hash}\",\"\"\r\n"),
+            format!(
+                "\"table\",\"guide\",\"2\",\"\",\"guide:2\",\"{source}\",\"{hash}\",\"  \"\r\n"
+            ),
+            format!(
+                "\"table\",\"guide\",\"3\",\"\",\"guide:3\",\"{source}\",\"{hash}\",\"{source}\"\r\n"
+            ),
+        ];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(catalog::BOM);
+        bytes.extend_from_slice(b"kind,table,id,field,key,source,source_sha256,translation\r\n");
+        for row in rows {
+            bytes.extend_from_slice(row.as_bytes());
+        }
+        fs::write(&path, bytes).expect("write catalog");
+
+        let selected = check_catalog(&path).expect("valid catalog");
+
+        assert_eq!(selected.rows, 3);
+        assert_eq!(selected.translated, 0);
+        let readiness = Readiness::compute(Some(&game(true)), Some(&selected), false, false);
+        assert!(!readiness.install);
+        assert_eq!(readiness.install_note, NO_TRANSLATIONS);
+    }
+
+    #[test]
+    fn a_translated_catalog_allows_install() {
+        let readiness = Readiness::compute(Some(&game(true)), Some(&catalog(1)), false, false);
+
+        assert!(readiness.install);
+        assert_eq!(readiness.install_note, INSTALL_READY);
+    }
+
+    #[test]
+    fn a_backup_keeps_restore_available_and_blocks_repeat_install() {
+        let readiness = Readiness::compute(Some(&game(false)), Some(&catalog(3)), true, false);
+
+        assert!(!readiness.install);
+        assert_eq!(readiness.install_note, INSTALL_BACKED_UP);
+        assert!(readiness.restore, "restore needs the backup, not the CSV");
+        assert!(!readiness.launch, "launch needs the executable");
+    }
+
+    #[test]
+    fn missing_selections_explain_which_step_is_incomplete() {
+        assert_eq!(
+            Readiness::compute(None, Some(&catalog(1)), false, false).install_note,
+            INSTALL_NEEDS_GAME
+        );
+        assert_eq!(
+            Readiness::compute(Some(&game(true)), None, false, false).install_note,
+            INSTALL_NEEDS_CATALOG
+        );
+    }
+
+    #[test]
+    fn a_running_task_disables_every_action() {
+        let readiness = Readiness::compute(Some(&game(true)), Some(&catalog(1)), false, true);
+
+        assert!(!readiness.extract);
+        assert!(!readiness.update);
+        assert!(!readiness.install);
+        assert!(!readiness.restore);
+        assert!(!readiness.launch);
     }
 }

@@ -19,7 +19,7 @@ use sha2::Sha256;
 
 use crate::backup::{Backup, BackupError};
 use crate::bundle::BundleError;
-use crate::catalog::{Row, RowKind, source_hash};
+use crate::catalog::{Row, RowKind, is_translated, source_hash};
 use crate::codec::{Codec, CodecError, WRAPPED_HEADER_SIZE};
 use crate::config::GAME_DATA_DIR;
 use crate::package::{Manifest, Package, PackageError};
@@ -83,6 +83,9 @@ pub fn build(
     let data_dir = game_root.join(GAME_DATA_DIR);
     let mut files = Vec::new();
     let mut stats = ApplyStats::default();
+    if !rows.iter().any(translated) {
+        return Err(ApplyError::NothingToTranslate);
+    }
 
     let table_rows = selected(rows, RowKind::Table);
     let startup_rows = selected(rows, RowKind::Startup);
@@ -128,6 +131,9 @@ pub fn build(
         }
     }
 
+    if files.is_empty() {
+        return Err(ApplyError::NothingToApply);
+    }
     for file in &files {
         let path = build_dir.join(&file.relative);
         if let Some(parent) = path.parent() {
@@ -145,7 +151,7 @@ pub fn build(
 }
 
 fn translated(row: &Row) -> bool {
-    !row.translation.trim().is_empty() && row.translation != row.source
+    is_translated(&row.source, &row.translation)
 }
 
 fn selected(rows: &[Row], kind: RowKind) -> Vec<Row> {
@@ -653,6 +659,9 @@ pub fn install(
     backup_dir: &Path,
     limit: Option<usize>,
 ) -> Result<InstallReport, ApplyError> {
+    if build.files.is_empty() {
+        return Err(ApplyError::NothingToApply);
+    }
     let targets = build
         .files
         .iter()
@@ -744,6 +753,10 @@ pub enum ApplyError {
     UnknownKey { key: String },
     /// Shared-row translations are not written by this build.
     UnsupportedShared,
+    /// The catalog has no rows to translate.
+    NothingToTranslate,
+    /// The translated rows produce no patch file to install.
+    NothingToApply,
     /// Static UI translations need the UnityCN key.
     StaticKeyRequired,
     /// The manifest hash file does not match.
@@ -780,6 +793,13 @@ impl fmt::Display for ApplyError {
             Self::UnsupportedShared => formatter.write_str(
                 "shared-row translations are not supported by this build; leave them blank",
             ),
+            Self::NothingToTranslate => formatter.write_str(
+                "the catalog has no translated rows; add a translation or choose another CSV",
+            ),
+            Self::NothingToApply => formatter.write_str(
+                "the catalog's translated rows produce no changes this build can apply; nothing \
+                 was installed",
+            ),
             Self::StaticKeyRequired => formatter.write_str(
                 "static UI translations need the UnityCN key; set PROMILIAEN_UNITY_KEY or restore the game key files",
             ),
@@ -815,5 +835,50 @@ impl From<BundleError> for ApplyError {
         Self::UnsupportedLayout {
             detail: error.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn a_build_without_translations_is_refused_before_reading_the_game() {
+        let temp = TempDir::new().expect("temp directory");
+        let root = temp.path().join("missing game");
+        let rows = [Row::new(
+            RowKind::Table,
+            "guide",
+            "1001",
+            "",
+            "guide:1001",
+            "設定",
+        )];
+
+        let error = build(&root, &rows, None, &temp.path().join("build"))
+            .expect_err("nothing to translate");
+
+        assert!(matches!(error, ApplyError::NothingToTranslate), "{error}");
+        assert!(!root.exists());
+        assert!(!temp.path().join("build").exists());
+    }
+
+    #[test]
+    fn an_empty_build_is_refused_before_a_backup_is_created() {
+        let temp = TempDir::new().expect("temp directory");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).expect("create game folder");
+        let build = Build {
+            files: Vec::new(),
+            stats: ApplyStats::default(),
+        };
+        let backup = temp.path().join("backup");
+
+        let error = install(&game, &build, &backup, None).expect_err("no files to install");
+
+        assert!(matches!(error, ApplyError::NothingToApply), "{error}");
+        assert!(!backup.exists(), "an empty backup is not created");
     }
 }

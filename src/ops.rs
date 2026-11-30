@@ -364,6 +364,11 @@ impl Installation {
             path: catalog_path.to_path_buf(),
             error,
         })?;
+        if parsed.translated == 0 {
+            return Err(OpsError::NoTranslations {
+                path: catalog_path.to_path_buf(),
+            });
+        }
         if self.build.exists() {
             fs::remove_dir_all(&self.build).map_err(|source| OpsError::Io {
                 path: self.build.clone(),
@@ -545,6 +550,8 @@ pub enum OpsError {
     ForeignBackup { path: PathBuf, install: PathBuf },
     /// A backup already exists and must be restored before another apply.
     BackupExists { path: PathBuf },
+    /// The catalog has no translated rows, so there is nothing to install.
+    NoTranslations { path: PathBuf },
     /// No backup was found for this installation.
     NoBackup {
         install: PathBuf,
@@ -600,6 +607,11 @@ impl fmt::Display for OpsError {
                 formatter,
                 "a backup already exists in {}. Run restore before applying another patch.",
                 path.parent().unwrap_or(Path::new("")).display()
+            ),
+            Self::NoTranslations { path } => write!(
+                formatter,
+                "{} has 0 translated rows. Add a translation or select another CSV.",
+                path.display()
             ),
             Self::NoBackup { install, searched } => {
                 write!(formatter, "no backup was found for {}", install.display())?;

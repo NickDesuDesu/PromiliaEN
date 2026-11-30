@@ -24,6 +24,7 @@ use promiliaen::{carry, game};
 
 const ID_GAME_PATH: i32 = 101;
 const ID_CATALOG_PATH: i32 = 111;
+const ID_INSTALL_NOTE: i32 = 131;
 const ID_STATUS: i32 = 201;
 const ID_EXTRACT: i32 = 121;
 const ID_UPDATE: i32 = 122;
@@ -270,7 +271,15 @@ fn the_numbered_steps_extract_update_install_and_restore() {
         "the extracted catalog is remembered"
     );
     assert!(enabled(window, ID_UPDATE), "update is now available");
-    assert!(enabled(window, ID_INSTALL), "install is now available");
+    assert!(
+        !enabled(window, ID_INSTALL),
+        "an untranslated extraction does not enable install"
+    );
+    assert!(
+        control_text(window, ID_INSTALL_NOTE) == promiliaen::gui::validate::NO_TRANSLATIONS,
+        "the zero-row reason is shown: {}",
+        control_text(window, ID_INSTALL_NOTE)
+    );
 
     // The same fixture produces identical bytes through the command line.
     let cli_extract = temp.path().join("cli-extract.csv");
@@ -320,7 +329,8 @@ fn the_numbered_steps_extract_update_install_and_restore() {
         "CLI and window agree on the updated catalog"
     );
 
-    // Translate one row in the selected catalog and install it.
+    // Translate one row in the selected catalog. The window does not poll the
+    // file, so reopen it to validate the edited CSV before installing.
     let mut catalog = catalog::read_combined(&fs::read(&updated).expect("read update"))
         .expect("read update catalog");
     let row: &mut Row = catalog
@@ -330,6 +340,15 @@ fn the_numbered_steps_extract_update_install_and_restore() {
         .expect("translated row");
     row.translation = "Quest start".to_owned();
     fs::write(&updated, catalog::render(&catalog.rows)).expect("write translation");
+
+    ui::close_and_wait(&mut session, window);
+    let mut session = ui::launch(&settings_path, Some(&state), Some(&save_dir));
+    let window =
+        ui::wait_for_window(session.id(), Duration::from_secs(15)).expect("the GUI did not reopen");
+    assert!(
+        enabled(window, ID_INSTALL),
+        "a translated catalog enables install"
+    );
 
     ui::click(ui::control(window, ID_INSTALL).expect("install button"));
     ui::wait_until(
