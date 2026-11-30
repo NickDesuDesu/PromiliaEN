@@ -59,7 +59,7 @@ use crate::gui::icon;
 use crate::gui::layout::{CLIENT_HEIGHT, CLIENT_WIDTH, Layout};
 use crate::gui::settings::{self, Settings};
 use crate::gui::validate::{self, CatalogFile, GameFolder, Problem};
-use crate::ops::{BackupLocation, Store};
+use crate::ops::{BackupLocation, BackupState, Store};
 use crate::unitycn::{self, KeyError};
 
 const WINDOW_CLASS: &str = "PromiliaEN.MainWindow";
@@ -162,6 +162,7 @@ struct App {
     settings_warning: Option<String>,
     save_problem: Option<String>,
     backup: Option<BackupLocation>,
+    empty_record: bool,
     readiness_problem: Option<String>,
     busy: Option<&'static str>,
     pending: Option<Arc<Mutex<Option<TaskOutcome>>>>,
@@ -251,6 +252,7 @@ impl App {
             settings_warning: loaded.warning,
             save_problem: None,
             backup: None,
+            empty_record: false,
             readiness_problem: None,
             busy: None,
             pending: None,
@@ -598,6 +600,7 @@ impl App {
     /// Look for a backup that belongs to the selected installation.
     fn refresh_readiness(&mut self) {
         self.backup = None;
+        self.empty_record = false;
         self.readiness_problem = None;
         let Some(game) = &self.game else {
             return;
@@ -610,8 +613,10 @@ impl App {
             }
         };
         let installation = store.installation(&game.root);
-        match installation.backup_location() {
-            Ok(location) => self.backup = location,
+        match installation.backup_state() {
+            Ok(BackupState::Recoverable(location)) => self.backup = Some(location),
+            Ok(BackupState::EmptyRecord { .. }) => self.empty_record = true,
+            Ok(BackupState::None) => {}
             Err(error) => self.readiness_problem = Some(error.to_string()),
         }
     }
@@ -662,6 +667,13 @@ impl App {
                 (None, None) => {
                     lines.push("Choose the game folder and your translation CSV.".to_owned());
                 }
+            }
+            if self.empty_record {
+                lines.push(
+                    "An empty backup record from an earlier version will be cleared when you \
+                     install."
+                        .to_owned(),
+                );
             }
         }
         lines.join("\r\n")
@@ -1607,10 +1619,15 @@ fn run_task(
                 .apply_catalog(catalog, key.as_ref())
                 .map_err(|error| error.to_string())?;
             Ok(format!(
-                "Installed {} file(s). {}. Originals are backed up in {}.",
+                "Installed {} file(s). {}. Originals are backed up in {}.{}",
                 report.installed.files,
                 report.stats,
-                report.backup.display()
+                report.backup.display(),
+                if report.recovered_empty {
+                    " An empty backup record from an earlier version was cleared."
+                } else {
+                    ""
+                }
             ))
         }
         TaskKind::Restore => {

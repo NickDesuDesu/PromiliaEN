@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use promiliaen::apply;
+use promiliaen::backup::Backup;
 use promiliaen::catalog::{self, Row, RowKind};
 use promiliaen::ops::{Installation, Store};
 use tempfile::TempDir;
@@ -127,6 +128,21 @@ fn failure(output: &Output) -> String {
 
 fn installation(state_root: &Path, game_root: &Path) -> Installation {
     Store::with_base(state_root).installation(game_root)
+}
+
+fn manifest_path(installation: &Installation) -> PathBuf {
+    installation.backup_dir().join("manifest.json")
+}
+
+/// Reproduce what the previous release wrote after an apply with nothing to
+/// translate: a valid manifest that lists no files.
+fn write_empty_manifest(installation: &Installation) {
+    fs::create_dir_all(installation.backup_dir()).expect("create backup folder");
+    fs::write(
+        manifest_path(installation),
+        b"{\n  \"version\": 1,\n  \"files\": []\n}\n",
+    )
+    .expect("write empty manifest");
 }
 
 #[test]
@@ -302,5 +318,180 @@ fn overlapping_operations_are_refused_until_the_lock_is_released() {
     ));
     assert_ne!(snapshot(&game), original);
     success(&run(&elsewhere, &game, &state, &["restore"]));
+    assert_same(&game, &original);
+}
+
+#[test]
+fn an_empty_record_from_a_previous_release_is_cleared_on_apply() {
+    let temp = TempDir::new().expect("temp directory");
+    let game = common::build_synthetic_game(&temp.path().join("Game"));
+    let original = snapshot(&game);
+    let state = temp.path().join("state");
+    let catalog_path = write_catalog(&temp.path().join("catalog.csv"));
+    let install = installation(&state, &game);
+    write_empty_manifest(&install);
+
+    let stdout = success(&run(
+        temp.path(),
+        &game,
+        &state,
+        &["apply", catalog_path.to_str().expect("catalog path")],
+    ));
+
+    assert!(
+        stdout.contains("Cleared an empty backup record"),
+        "the recovery is reported: {stdout}"
+    );
+    assert_ne!(snapshot(&game), original, "the game was patched");
+    let backup = install
+        .backup_location()
+        .expect("read the new backup")
+        .expect("a real backup replaced the empty record");
+    let files = Backup::open(backup.directory())
+        .expect("open the new backup")
+        .files()
+        .len();
+    assert!(files >= 3, "the backup records the installed files");
+
+    success(&run(temp.path(), &game, &state, &["restore"]));
+    assert_same(&game, &original);
+    assert_eq!(
+        install.backup_location().expect("look for a backup"),
+        None,
+        "the restored backup and the empty record are both gone"
+    );
+}
+
+#[test]
+fn an_empty_record_with_payloads_is_preserved() {
+    let temp = TempDir::new().expect("temp directory");
+    let game = common::build_synthetic_game(&temp.path().join("Game"));
+    let original = snapshot(&game);
+    let state = temp.path().join("state");
+    let catalog_path = write_catalog(&temp.path().join("catalog.csv"));
+    let install = installation(&state, &game);
+    write_empty_manifest(&install);
+    let payload = install.backup_dir().join("0000.original");
+    fs::write(&payload, b"leftover bytes").expect("write unexpected payload");
+    let manifest_before = fs::read(manifest_path(&install)).expect("read manifest");
+
+    let stderr = failure(&run(
+        temp.path(),
+        &game,
+        &state,
+        &["apply", catalog_path.to_str().expect("catalog path")],
+    ));
+
+    assert!(stderr.contains("empty record"), "{stderr}");
+    assert!(stderr.contains("0000.original"), "{stderr}");
+    assert_eq!(
+        fs::read(manifest_path(&install)).expect("read manifest"),
+        manifest_before,
+        "the record was not retired"
+    );
+    assert_eq!(
+        fs::read(&payload).expect("read payload"),
+        b"leftover bytes",
+        "the unexpected file was not removed"
+    );
+    assert_same(&game, &original);
+}
+
+#[test]
+fn a_malformed_backup_manifest_is_preserved() {
+    let temp = TempDir::new().expect("temp directory");
+    let game = common::build_synthetic_game(&temp.path().join("Game"));
+    let original = snapshot(&game);
+    let state = temp.path().join("state");
+    let catalog_path = write_catalog(&temp.path().join("catalog.csv"));
+    let install = installation(&state, &game);
+    fs::create_dir_all(install.backup_dir()).expect("create backup folder");
+    fs::write(manifest_path(&install), b"{not json").expect("write malformed manifest");
+
+    let stderr = failure(&run(
+        temp.path(),
+        &game,
+        &state,
+        &["apply", catalog_path.to_str().expect("catalog path")],
+    ));
+
+    assert!(stderr.contains("invalid backup manifest"), "{stderr}");
+    assert_eq!(
+        fs::read(manifest_path(&install)).expect("read manifest"),
+        b"{not json",
+        "the malformed record was preserved"
+    );
+    assert_same(&game, &original);
+}
+
+#[test]
+fn another_installations_empty_record_is_left_alone() {
+    let temp = TempDir::new().expect("temp directory");
+    let first = common::build_synthetic_game(&temp.path().join("First Game"));
+    let second = common::build_synthetic_game(&temp.path().join("Second Game"));
+    let state = temp.path().join("state");
+    let catalog_path = write_catalog(&temp.path().join("catalog.csv"));
+    let first_install = installation(&state, &first);
+    write_empty_manifest(&first_install);
+    let first_manifest = fs::read(manifest_path(&first_install)).expect("read manifest");
+
+    success(&run(
+        temp.path(),
+        &second,
+        &state,
+        &["apply", catalog_path.to_str().expect("catalog path")],
+    ));
+
+    assert_eq!(
+        fs::read(manifest_path(&first_install)).expect("read first manifest"),
+        first_manifest,
+        "the other installation's record was not retired"
+    );
+    assert_eq!(
+        installation(&state, &first)
+            .backup_state()
+            .expect("read first state"),
+        promiliaen::ops::BackupState::EmptyRecord {
+            directory: first_install.backup_dir().to_path_buf()
+        },
+        "the other installation still owns its empty record"
+    );
+}
+
+#[test]
+fn a_partially_applied_backup_blocks_apply_and_restores() {
+    let temp = TempDir::new().expect("temp directory");
+    let game = common::build_synthetic_game(&temp.path().join("Game"));
+    let original = snapshot(&game);
+    let state = temp.path().join("state");
+    let catalog_path = write_catalog(&temp.path().join("catalog.csv"));
+    let install = installation(&state, &game);
+    let build = apply::build(
+        &game,
+        &catalog_rows(),
+        None,
+        &temp.path().join("partial-build"),
+    )
+    .expect("build patch");
+    let report = apply::install(&game, &build, install.backup_dir(), Some(1))
+        .expect("install one file and stop");
+    assert!(report.partial);
+    let interrupted = snapshot(&game);
+    assert_ne!(interrupted, original);
+
+    let stderr = failure(&run(
+        temp.path(),
+        &game,
+        &state,
+        &["apply", catalog_path.to_str().expect("catalog path")],
+    ));
+    assert!(stderr.contains("backup already exists"), "{stderr}");
+    assert_same(&game, &interrupted);
+    assert!(
+        manifest_path(&install).is_file(),
+        "the interrupted backup is still recorded"
+    );
+
+    success(&run(temp.path(), &game, &state, &["restore"]));
     assert_same(&game, &original);
 }

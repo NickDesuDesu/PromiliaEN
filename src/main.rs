@@ -168,6 +168,9 @@ fn apply_catalog(game_dir: Option<&std::ffi::OsStr>, catalog_path: &Path) -> Res
             ""
         }
     );
+    if report.recovered_empty {
+        println!("Cleared an empty backup record left by an earlier version.");
+    }
     println!("Originals are backed up in {}", report.backup.display());
     Ok(())
 }

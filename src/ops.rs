@@ -109,6 +109,18 @@ pub struct Installation {
     build: PathBuf,
 }
 
+/// What one installation's backup directory holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackupState {
+    /// Nothing is recorded, so there is nothing to restore.
+    None,
+    /// A backup with recorded originals that can be restored.
+    Recoverable(BackupLocation),
+    /// A valid zero-file manifest, which older releases wrote when an apply
+    /// had nothing to translate. Applying may retire it; it cannot be restored.
+    EmptyRecord { directory: PathBuf },
+}
+
 /// A backup that can be restored, and whether it lives at the old location.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackupLocation {
@@ -157,6 +169,8 @@ pub struct ApplyReport {
     pub backup: PathBuf,
     /// Staging directory used for the build.
     pub build: PathBuf,
+    /// Whether a zero-file backup record from an older release was retired.
+    pub recovered_empty: bool,
 }
 
 /// Result of restoring an installation.
@@ -257,19 +271,29 @@ impl Installation {
         Ok(OperationLock { file })
     }
 
-    /// Find the backup that belongs to this installation, preferring the
-    /// per-install location and falling back to a legacy `tmp/backup`
-    /// manifest whose destinations are inside this installation.
-    pub fn backup_location(&self) -> Result<Option<BackupLocation>, OpsError> {
+    /// Inspect the backup for this installation, preferring the per-install
+    /// location and falling back to a legacy `tmp/backup` manifest whose
+    /// destinations are inside this installation.
+    pub fn backup_state(&self) -> Result<BackupState, OpsError> {
         if self.backup.join(MANIFEST).is_file() {
             let backup = Backup::open(&self.backup).map_err(OpsError::Backup)?;
+            if backup.files().is_empty() {
+                // A zero-file manifest is the no-op an older release wrote
+                // when an apply had nothing to translate. Treat it as
+                // recoverable only when it is this installation's own clean
+                // record; anything else is preserved and reported.
+                self.check_empty_record(&self.backup)?;
+                return Ok(BackupState::EmptyRecord {
+                    directory: self.backup.clone(),
+                });
+            }
             if !belongs_to(&backup, &self.root) {
                 return Err(OpsError::ForeignBackup {
                     path: self.backup.join(MANIFEST),
                     install: self.root.clone(),
                 });
             }
-            return Ok(Some(BackupLocation {
+            return Ok(BackupState::Recoverable(BackupLocation {
                 directory: self.backup.clone(),
                 legacy: false,
             }));
@@ -280,14 +304,86 @@ impl Installation {
             }
             let backup = Backup::open(&candidate).map_err(OpsError::Backup)?;
             if belongs_to(&backup, &self.root) {
-                return Ok(Some(BackupLocation {
+                return Ok(BackupState::Recoverable(BackupLocation {
                     directory: candidate,
                     legacy: true,
                 }));
             }
-            // Another installation owns this one; leave it for that install.
+            // Another installation owns this one, or a zero-file legacy record
+            // has no destinations to prove ownership. Leave it in place.
         }
-        Ok(None)
+        Ok(BackupState::None)
+    }
+
+    /// Find the backup that belongs to this installation.
+    ///
+    /// A confirmed zero-file record from an older release is not a backup, so
+    /// it is reported as `None` here; [`Installation::backup_state`] exposes
+    /// it so the window can explain it.
+    pub fn backup_location(&self) -> Result<Option<BackupLocation>, OpsError> {
+        match self.backup_state()? {
+            BackupState::Recoverable(location) => Ok(Some(location)),
+            BackupState::None | BackupState::EmptyRecord { .. } => Ok(None),
+        }
+    }
+
+    /// Recheck that `directory` is this installation's own zero-file record:
+    /// the per-install backup folder, a valid manifest, and nothing else.
+    fn check_empty_record(&self, directory: &Path) -> Result<(), OpsError> {
+        if directory != self.backup.as_path() || directory.parent() != Some(self.state.as_path()) {
+            return Err(OpsError::EmptyBackupContent {
+                directory: directory.to_path_buf(),
+                detail: "it is not this installation's own backup folder".to_owned(),
+            });
+        }
+        let entries = fs::read_dir(directory).map_err(|source| OpsError::Io {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+        let mut unexpected = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| OpsError::Io {
+                path: directory.to_path_buf(),
+                source,
+            })?;
+            if entry.file_name().to_string_lossy() != MANIFEST {
+                unexpected.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        if unexpected.is_empty() {
+            return Ok(());
+        }
+        unexpected.sort();
+        let shown = unexpected
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(OpsError::EmptyBackupContent {
+            directory: directory.to_path_buf(),
+            detail: format!(
+                "it also contains {} unexpected file(s): {shown}",
+                unexpected.len()
+            ),
+        })
+    }
+
+    /// Retire a confirmed zero-file record. The caller holds the exclusive
+    /// lock, so the format and contents are rechecked immediately before the
+    /// folder is removed.
+    fn retire_empty_record(&self) -> Result<(), OpsError> {
+        let backup = Backup::open(&self.backup).map_err(OpsError::Backup)?;
+        if !backup.files().is_empty() {
+            return Err(OpsError::BackupExists {
+                path: self.backup.join(MANIFEST),
+            });
+        }
+        self.check_empty_record(&self.backup)?;
+        fs::remove_dir_all(&self.backup).map_err(|source| OpsError::Io {
+            path: self.backup.clone(),
+            source,
+        })
     }
 
     fn legacy_candidates(&self) -> Vec<PathBuf> {
@@ -351,7 +447,8 @@ impl Installation {
     ) -> Result<ApplyReport, OpsError> {
         let _lock = self.lock_exclusive()?;
         self.verify()?;
-        if let Some(existing) = self.backup_location()? {
+        let backup_state = self.backup_state()?;
+        if let BackupState::Recoverable(existing) = &backup_state {
             return Err(OpsError::BackupExists {
                 path: existing.directory.join(MANIFEST),
             });
@@ -369,6 +466,13 @@ impl Installation {
                 path: catalog_path.to_path_buf(),
             });
         }
+        let recovered_empty = match backup_state {
+            BackupState::EmptyRecord { .. } => {
+                self.retire_empty_record()?;
+                true
+            }
+            _ => false,
+        };
         if self.build.exists() {
             fs::remove_dir_all(&self.build).map_err(|source| OpsError::Io {
                 path: self.build.clone(),
@@ -384,6 +488,7 @@ impl Installation {
             installed,
             backup: self.backup.clone(),
             build: self.build.clone(),
+            recovered_empty,
         })
     }
 
@@ -548,6 +653,8 @@ pub enum OpsError {
     Busy { path: PathBuf, detail: String },
     /// The saved backup belongs to a different installation.
     ForeignBackup { path: PathBuf, install: PathBuf },
+    /// A zero-file backup record has unexpected contents, so it was preserved.
+    EmptyBackupContent { directory: PathBuf, detail: String },
     /// A backup already exists and must be restored before another apply.
     BackupExists { path: PathBuf },
     /// The catalog has no translated rows, so there is nothing to install.
@@ -602,6 +709,12 @@ impl fmt::Display for OpsError {
                  remove it.",
                 path.display(),
                 install.display()
+            ),
+            Self::EmptyBackupContent { directory, detail } => write!(
+                formatter,
+                "the backup in {} is an empty record from an earlier version, but {detail}. \
+                 Nothing was changed; inspect that folder and remove it before installing.",
+                directory.display()
             ),
             Self::BackupExists { path } => write!(
                 formatter,
