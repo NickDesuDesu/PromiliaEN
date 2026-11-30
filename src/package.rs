@@ -16,6 +16,7 @@
 //! precedence over the build that shipped in
 //! `StreamingAssets/.res/<package>`.
 
+use std::collections::HashMap;
 use std::error;
 use std::fmt;
 use std::fs::File;
@@ -590,6 +591,94 @@ impl Package {
             });
         }
         self.pack_path(pack)
+    }
+
+    /// List the pack files in this package's pack folders once.
+    ///
+    /// A manifest can list tens of thousands of bundles but only a few packs
+    /// may exist in a cached install. This replaces one metadata lookup per
+    /// bundle with one directory scan per pack folder. Returns `None` when a
+    /// pack folder cannot be read, so the caller can fall back to the exact
+    /// per-bundle lookup.
+    pub fn existing_packs(&self) -> Option<HashMap<String, Vec<PathBuf>>> {
+        let mut packs: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for dir in &self.pack_dirs {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                packs.entry(name.to_owned()).or_default().push(entry.path());
+            }
+        }
+        Some(packs)
+    }
+
+    /// Resolve `bundle`'s pack from a listing made by [`Package::existing_packs`].
+    ///
+    /// The same pack/range and declared-size checks as [`Package::bundle_path`]
+    /// apply, but packs that are absent are reported as `None` (skip the
+    /// bundle) without a filesystem lookup per bundle.
+    pub fn bundle_path_from(
+        &self,
+        manifest: &Manifest,
+        bundle: &BundleEntry,
+        packs: &HashMap<String, Vec<PathBuf>>,
+    ) -> Result<Option<PathBuf>, PackageError> {
+        let pack = manifest
+            .pack(bundle.pack_index)
+            .ok_or_else(|| PackageError::InvalidBundle {
+                index: bundle.index,
+                detail: format!(
+                    "refers to pack {}, which is not in the manifest",
+                    bundle.pack_index
+                ),
+            })?;
+        let end =
+            bundle
+                .offset
+                .checked_add(bundle.size)
+                .ok_or_else(|| PackageError::InvalidBundle {
+                    index: bundle.index,
+                    detail: "size and offset overflow".to_owned(),
+                })?;
+        if end > pack.size {
+            return Err(PackageError::InvalidBundle {
+                index: bundle.index,
+                detail: format!(
+                    "range {}..{end} exceeds pack {} ({} bytes)",
+                    bundle.offset, pack.name, pack.size
+                ),
+            });
+        }
+        let mut mismatched = None;
+        if let Some(paths) = packs.get(&pack.name) {
+            for path in paths {
+                let Ok(metadata) = std::fs::metadata(path) else {
+                    continue;
+                };
+                if !metadata.is_file() {
+                    continue;
+                }
+                if metadata.len() == pack.size {
+                    return Ok(Some(path.clone()));
+                }
+                mismatched.get_or_insert((path.clone(), metadata.len()));
+            }
+        }
+        if let Some((path, actual)) = mismatched {
+            return Err(PackageError::PackSize {
+                path,
+                declared: pack.size,
+                actual,
+            });
+        }
+        Ok(None)
     }
 
     /// Read the bytes of `bundle` from the pack that contains it.
@@ -1485,6 +1574,102 @@ mod tests {
             let (first, second) = split_base38(name);
             assert_eq!(format!("{}{}", base38(first), base38(second)), name);
         }
+    }
+
+    #[test]
+    fn a_pack_listing_skips_absent_packs_and_resolves_present_ones() {
+        let data = TempDir::new().expect("temp directory");
+        let pack = pack_bytes(300);
+        let manifest = build_manifest(
+            "raw_base_package",
+            "7",
+            &[
+                SyntheticBundle {
+                    size: 100,
+                    crc32: crc32(&pack[0..100]),
+                    pack_index: 0,
+                    offset: 0,
+                },
+                SyntheticBundle {
+                    size: 100,
+                    crc32: crc32(&pack[100..200]),
+                    pack_index: 1,
+                    offset: 0,
+                },
+            ],
+            &[
+                SyntheticPack {
+                    name: "present.r".to_owned(),
+                    size: pack.len() as u64,
+                    crc32: crc32(&pack),
+                },
+                SyntheticPack {
+                    name: "absent.r".to_owned(),
+                    size: pack.len() as u64,
+                    crc32: crc32(&pack),
+                },
+            ],
+        );
+        write_package(
+            data.path(),
+            PackageLayer::Update,
+            "raw_base_package",
+            "7",
+            &manifest,
+            &[("present.r", &pack)],
+        );
+        let package = Package::open(data.path(), "raw_base_package").expect("open package");
+        let manifest = package.manifest().expect("parse manifest");
+        let packs = package.existing_packs().expect("list packs");
+
+        assert_eq!(packs.get("present.r").map(Vec::len), Some(1));
+        assert!(!packs.contains_key("absent.r"));
+        let present = package
+            .bundle_path_from(&manifest, &manifest.bundles()[0], &packs)
+            .expect("present bundle");
+        assert!(present.is_some_and(|path| path.ends_with("present.r")));
+        let absent = package
+            .bundle_path_from(&manifest, &manifest.bundles()[1], &packs)
+            .expect("absent pack is skipped");
+        assert!(absent.is_none());
+    }
+
+    #[test]
+    fn a_listed_pack_still_checks_its_declared_size() {
+        let data = TempDir::new().expect("temp directory");
+        let pack = pack_bytes(300);
+        let manifest = build_manifest(
+            "raw_base_package",
+            "8",
+            &[SyntheticBundle {
+                size: 100,
+                crc32: crc32(&pack[0..100]),
+                pack_index: 0,
+                offset: 0,
+            }],
+            &[SyntheticPack {
+                name: "short.r".to_owned(),
+                size: pack.len() as u64,
+                crc32: crc32(&pack),
+            }],
+        );
+        write_package(
+            data.path(),
+            PackageLayer::Update,
+            "raw_base_package",
+            "8",
+            &manifest,
+            &[("short.r", &pack[..40])],
+        );
+        let package = Package::open(data.path(), "raw_base_package").expect("open package");
+        let manifest = package.manifest().expect("parse manifest");
+        let packs = package.existing_packs().expect("list packs");
+
+        let error = package
+            .bundle_path_from(&manifest, &manifest.bundles()[0], &packs)
+            .expect_err("the pack is shorter than declared");
+
+        assert!(matches!(error, PackageError::PackSize { .. }), "{error}");
     }
 
     #[test]

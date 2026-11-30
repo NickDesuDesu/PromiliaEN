@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::Row;
-use crate::codec::{Codec, CodecError, WRAPPED_HEADER_SIZE};
+use crate::codec::{self, Codec, CodecError, WRAPPED_HEADER_SIZE};
+use crate::concurrency;
 use crate::config::{GAME_DATA_DIR, ProcessEnvironment};
 use crate::diag;
 use crate::extract::{self, ExtractError, ExtractionStats};
@@ -66,6 +67,18 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
         &format!("{} candidate archives", candidates.len()),
     );
 
+    let workers = concurrency::resolve(
+        &ProcessEnvironment,
+        codec::RECOVERY_CHUNKS,
+        codec::RECOVERY_CHUNK_MIB,
+        2,
+    );
+    diag::info(
+        "extract",
+        "workers",
+        &format!("{} workers: {}", workers.workers, workers.reason),
+    );
+
     let mut last_codec_error = None;
     for (group_index, group) in group_candidates(candidates).into_iter().enumerate() {
         diag::info(
@@ -104,7 +117,7 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
         );
         let references = archives.iter().map(Vec::as_slice).collect::<Vec<&[u8]>>();
         let codec_started = std::time::Instant::now();
-        let codec = match Codec::recover(&references) {
+        let codec = match Codec::recover_with(&references, workers.workers) {
             Ok(codec) => {
                 diag::info(
                     "extract",
@@ -261,14 +274,19 @@ fn collect_candidates(data_dir: &Path) -> Result<Vec<Candidate>, GameError> {
         let layers = Package::layers(data_dir, package_name).map_err(GameError::Package)?;
         for package in layers {
             let manifest = package.manifest().map_err(GameError::Package)?;
+            let packs = package.existing_packs();
             diag::info(
                 "extract",
                 "package",
                 &format!(
-                    "{package_name} {} revision {} ({} bundles)",
+                    "{package_name} {} revision {} ({} bundles, {} pack files present)",
                     package.layer(),
                     package.revision(),
-                    manifest.bundles().len()
+                    manifest.bundles().len(),
+                    packs
+                        .as_ref()
+                        .map(|packs| packs.values().map(Vec::len).sum::<usize>())
+                        .unwrap_or(0)
                 ),
             );
             for (index, bundle) in manifest.bundles().iter().enumerate() {
@@ -283,10 +301,17 @@ fn collect_candidates(data_dir: &Path) -> Result<Vec<Candidate>, GameError> {
                         ),
                     );
                 }
-                let path = match package.bundle_path(&manifest, bundle) {
-                    Ok(path) => path,
-                    Err(PackageError::PackNotFound { .. }) => continue,
-                    Err(error) => return Err(GameError::Package(error)),
+                let path = match &packs {
+                    Some(packs) => match package.bundle_path_from(&manifest, bundle, packs) {
+                        Ok(Some(path)) => path,
+                        Ok(None) => continue,
+                        Err(error) => return Err(GameError::Package(error)),
+                    },
+                    None => match package.bundle_path(&manifest, bundle) {
+                        Ok(path) => path,
+                        Err(PackageError::PackNotFound { .. }) => continue,
+                        Err(error) => return Err(GameError::Package(error)),
+                    },
                 };
                 let Some(header) = read_header(&path)? else {
                     continue;

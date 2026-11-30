@@ -112,6 +112,8 @@ Every command and window run also writes a timestamped session log to `%LOCALAPP
 
 The game folder resolves from `--game-dir`, else `PROMILIAEN_GAME_DIR`, else `config/game.local.json`. The patcher derives the UnityCN bundle key from the installed game when an operation needs it; set `PROMILIAEN_UNITY_KEY` to the 16-byte key to override derivation.
 
+Extract and Update recover the wrapped-archive codec with a bounded worker pool. The count comes from the CPUs available to the process and the pending work, and `PROMILIAEN_JOBS=<n>` forces a count while `PROMILIAEN_MEMORY_MB=<n>` caps the parallel buffer budget (default 512 MiB). A single or unknown CPU, a job too small to split, or a budget that cannot hold two jobs falls back to one worker. Archive reads stay sequential; only the in-memory histogram chunks run in parallel, so a slower shared folder is never hit by several readers at once.
+
 ## Desktop window
 
 Run the Windows app with `cargo run --locked --bin PromiliaEN-GUI`; the release build produces `PromiliaEN-GUI.exe` and keeps `promiliaen.exe` as the console binary. The window has a fixed size, validates the selected game folder (`AzurPromiliaJP_Data` is required, `AzurPromiliaJP.exe` is checked for launching) and translation CSV, and shows a short correction beside a field that is wrong.

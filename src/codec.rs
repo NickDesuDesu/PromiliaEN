@@ -14,6 +14,8 @@
 
 use std::error;
 use std::fmt;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Size of the unwrapped archive header.
 pub const WRAPPED_HEADER_SIZE: usize = 4120;
@@ -25,6 +27,11 @@ pub const WRAPPED_BLOCKS: usize = 256;
 pub const WRAPPED_PERIOD: usize = WRAPPED_BLOCK_SIZE * WRAPPED_BLOCKS;
 /// Number of mask slices recovered at once; bounds the histogram memory.
 const RECOVERY_CHUNK: usize = 8;
+/// Independent histogram chunks a recovery can split across workers.
+pub const RECOVERY_CHUNKS: usize = (WRAPPED_BLOCKS + RECOVERY_CHUNK - 1) / RECOVERY_CHUNK;
+/// Approximate memory one recovery chunk allocates, in MiB.
+pub const RECOVERY_CHUNK_MIB: u64 =
+    (RECOVERY_CHUNK * WRAPPED_BLOCK_SIZE * 256 * std::mem::size_of::<u32>()) as u64 / (1024 * 1024);
 
 /// A recovered XOR mask for wrapped archives that share a header.
 #[derive(Clone, Debug)]
@@ -33,13 +40,22 @@ pub struct Codec {
 }
 
 impl Codec {
-    /// Recover the mask shared by `archives`.
+    /// Recover the mask shared by `archives` with one worker.
     ///
     /// All archives must belong to the same wrapper build; group them by their
     /// 4120-byte headers before calling. Recovery needs enough structured
     /// payload data to make the peaks unambiguous, so pass every archive in a
     /// group rather than a tiny fragment.
     pub fn recover(archives: &[&[u8]]) -> Result<Self, CodecError> {
+        Self::recover_with(archives, 1)
+    }
+
+    /// Recover the mask using at most `workers` threads for the independent
+    /// histogram chunks.
+    ///
+    /// The result does not depend on the worker count: chunks are assembled in
+    /// mask order and each chunk's tie-breaking is unchanged.
+    pub fn recover_with(archives: &[&[u8]], workers: usize) -> Result<Self, CodecError> {
         if archives.is_empty() {
             return Err(CodecError::NoSamples);
         }
@@ -47,7 +63,7 @@ impl Codec {
             validate_wrapped(archive)?;
         }
 
-        let samples = collect_samples(archives);
+        let samples = collect_samples(archives, workers.max(1));
 
         // The strongest sample becomes the alignment anchor. The first sample
         // wins a tie, matching the reference implementation.
@@ -194,48 +210,86 @@ struct Sample {
 }
 
 /// Build one peak sample per mask slice.
-fn collect_samples(archives: &[&[u8]]) -> Vec<Sample> {
-    let mut samples = Vec::with_capacity(WRAPPED_BLOCKS);
-    let mut first_block = 0;
-    while first_block < WRAPPED_BLOCKS {
-        let last_block = (first_block + RECOVERY_CHUNK).min(WRAPPED_BLOCKS);
-        let chunk_blocks = last_block - first_block;
-        let mut histograms = vec![0_u32; chunk_blocks * WRAPPED_BLOCK_SIZE * 256];
-
-        for archive in archives {
-            for (slot, block_index) in (first_block..last_block).enumerate() {
-                let mut start = block_index * WRAPPED_BLOCK_SIZE;
-                while start < archive.len() {
-                    let from = WRAPPED_HEADER_SIZE.saturating_sub(start);
-                    let to = WRAPPED_BLOCK_SIZE.min(archive.len() - start);
-                    for i in from..to {
-                        let value = archive[start + i] as usize;
-                        let base = (slot * WRAPPED_BLOCK_SIZE + i) * 256;
-                        histograms[base + value] += 1;
-                    }
-                    start += WRAPPED_PERIOD;
-                }
-            }
+fn collect_samples(archives: &[&[u8]], workers: usize) -> Vec<Sample> {
+    let chunks = WRAPPED_BLOCKS.div_ceil(RECOVERY_CHUNK);
+    if workers <= 1 || chunks <= 1 {
+        let mut samples = Vec::with_capacity(WRAPPED_BLOCKS);
+        for chunk in 0..chunks {
+            samples.extend(collect_chunk(archives, chunk));
         }
+        return samples;
+    }
 
-        for slot in 0..chunk_blocks {
-            let mut top = vec![0_u8; WRAPPED_BLOCK_SIZE];
-            let mut weights = vec![0_u32; WRAPPED_BLOCK_SIZE];
-            let mut strength = 0_u64;
-            for i in 0..WRAPPED_BLOCK_SIZE {
-                let base = (slot * WRAPPED_BLOCK_SIZE + i) * 256;
-                let (value, weight) = peak(&histograms[base..base + 256]);
-                top[i] = value;
-                weights[i] = weight;
-                strength += u64::from(weight);
-            }
-            samples.push(Sample {
-                top,
-                weights,
-                strength,
+    let next = AtomicUsize::new(0);
+    let collected = Mutex::new(Vec::with_capacity(chunks));
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(chunks) {
+            scope.spawn(|| {
+                loop {
+                    let chunk = next.fetch_add(1, Ordering::Relaxed);
+                    if chunk >= chunks {
+                        break;
+                    }
+                    let samples = collect_chunk(archives, chunk);
+                    collected
+                        .lock()
+                        .expect("the sample collector is not poisoned")
+                        .push((chunk, samples));
+                }
             });
         }
-        first_block = last_block;
+    });
+    let mut collected = collected
+        .into_inner()
+        .expect("the sample collector is not poisoned");
+    collected.sort_by_key(|(chunk, _)| *chunk);
+    let mut samples = Vec::with_capacity(WRAPPED_BLOCKS);
+    for (_, chunk) in collected {
+        samples.extend(chunk);
+    }
+    samples
+}
+
+/// Build the samples for one chunk of mask slices.
+fn collect_chunk(archives: &[&[u8]], chunk: usize) -> Vec<Sample> {
+    let first_block = chunk * RECOVERY_CHUNK;
+    let last_block = (first_block + RECOVERY_CHUNK).min(WRAPPED_BLOCKS);
+    let chunk_blocks = last_block - first_block;
+    let mut histograms = vec![0_u32; chunk_blocks * WRAPPED_BLOCK_SIZE * 256];
+
+    for archive in archives {
+        for (slot, block_index) in (first_block..last_block).enumerate() {
+            let mut start = block_index * WRAPPED_BLOCK_SIZE;
+            while start < archive.len() {
+                let from = WRAPPED_HEADER_SIZE.saturating_sub(start);
+                let to = WRAPPED_BLOCK_SIZE.min(archive.len() - start);
+                for i in from..to {
+                    let value = archive[start + i] as usize;
+                    let base = (slot * WRAPPED_BLOCK_SIZE + i) * 256;
+                    histograms[base + value] += 1;
+                }
+                start += WRAPPED_PERIOD;
+            }
+        }
+    }
+
+    let mut samples = Vec::with_capacity(chunk_blocks);
+    for slot in 0..chunk_blocks {
+        let mut top = vec![0_u8; WRAPPED_BLOCK_SIZE];
+        let mut weights = vec![0_u32; WRAPPED_BLOCK_SIZE];
+        let mut strength = 0_u64;
+        for i in 0..WRAPPED_BLOCK_SIZE {
+            let base = (slot * WRAPPED_BLOCK_SIZE + i) * 256;
+            let (value, weight) = peak(&histograms[base..base + 256]);
+            top[i] = value;
+            weights[i] = weight;
+            strength += u64::from(weight);
+        }
+        samples.push(Sample {
+            top,
+            weights,
+            strength,
+        });
     }
     samples
 }
@@ -416,6 +470,24 @@ mod tests {
             mask,
             plaintext,
             archive,
+        }
+    }
+
+    #[test]
+    fn every_worker_count_recovers_the_same_mask() {
+        let fixture = synthetic();
+        let serial = Codec::recover(&[&fixture.archive]).expect("serial recovery");
+
+        for workers in [1, 2, 3, 4, 8] {
+            let codec = Codec::recover_with(&[&fixture.archive], workers)
+                .unwrap_or_else(|error| panic!("{workers} workers: {error}"));
+
+            assert_eq!(codec.mask(), serial.mask(), "{workers} workers");
+            assert_eq!(
+                codec.decode(&fixture.archive).expect("decode"),
+                fixture.plaintext,
+                "{workers} workers"
+            );
         }
     }
 

@@ -6,9 +6,6 @@ Build each capability in Rust. The acceptance criteria describe observable behav
 
 ## To do
 
-- [ ] **T-027 — Speed up Extract and Update within the machine's limits.** Optimize the measured bottleneck shared by both commands first. If independent CPU work benefits from threading, use a bounded worker pool. Choose concurrency from the CPU capacity available to the process, estimated peak memory per job, and the amount of pending work. Bound outstanding archive buffers and concurrent reads separately, especially on shared folders. Fall back to one worker for small jobs, constrained machines, or unknown budgets. Preserve package selection priority, row order, hashes, carryover decisions, and errors across worker counts. Log the chosen concurrency and reason once per operation.
-      **Done when** serial and automatic modes produce byte-identical CSVs and matching update counts on the same inputs across repeated runs. Exercise one available CPU, a low memory budget, and multiple workers through injectable limits. Report before/after release timings and peak memory using T-026's workload. Keep parallelism only where measurements justify it. Build the updated GUI and CLI together and record their paths for testing.
-
 ## In progress
 
 (none)
@@ -105,6 +102,10 @@ Build each capability in Rust. The acceptance criteria describe observable behav
       **Decisions:** The comparison uses the staged originals rather than the 93.9 GB live install on the VMware shared folder: the staged files are the revision the golden captures use, only 276 MB are read, and the reference CLI rejects a `\\` game root for its startup read. Shared-folder behavior is therefore not timed; the source for every recorded run is the local fixed disk. Outputs are compared by row count, per-kind counts, and a normalized SHA-256 over parsed rows (ignoring quoting and row order), because the old CLI's CSV writer and row order intentionally differ from the required eight-column output; the rows themselves are identical. Peak memory for the reference includes its Node child, so the two memory figures describe process trees rather than one image. The phase log shows codec recovery is CPU-bound (1.63 s for 162.9 MB of wrapped archives) while candidate scanning is mostly 26,757 repeated pack-existence checks for only two present packs; both are shared by Extract and Update, which makes the archive phase the first target for T-027.
       **Verified:** Three warm runs per workload plus the validation runs above; all runs produced the expected row counts and hashes. The no-log runs (log folder blocked) measured 4.184/4.218/4.252 s against 4.126/4.216/4.289 s with logging, so logging is not a factor. The full local measurement script, raw JSON, and outputs are under the git-ignored `tmp/measure/` for reuse by T-027. Added timing lines to the extraction log were exercised by the full check.
 
+- [x] **T-027 — Speed up Extract and Update within the machine's limits.** Added `src/concurrency.rs`, which chooses a bounded worker count from the CPUs available to the process, a 32 MiB per-recovery-job estimate, the 32 codec histogram chunks, and optional `PROMILIAEN_JOBS` / `PROMILIAEN_MEMORY_MB` overrides (default budget 512 MiB). Small jobs, one or unknown CPUs, and budgets below two jobs stay serial; an explicit job count is authoritative but never exceeds the work. `Codec::recover_with` runs only the independent histogram chunk collection on the pool, merges samples in chunk order, and leaves the alignment, vote, rotation, and tie-breaking logic unchanged; `Codec::recover` stays serial. Game extraction resolves and logs the decision once per operation and passes it to recovery. Candidate scanning now lists each package's pack folders once (`Package::existing_packs` / `bundle_path_from`) instead of doing a filesystem lookup for every one of the 26,757 manifest bundles, while keeping directory priority, range checks, and declared-size errors and falling back to the old lookup when a pack folder cannot be read.
+      **Decisions:** Archive reads remain serial and only the in-memory histogram chunks are parallel, so a slower shared folder is never hit by several readers at once; the memory budget covers those 32 MiB chunk buffers. The default policy picked six workers on this machine, and peak working set did not rise because row generation, not recovery buffers, is the peak. Pack listing is a pure lookup optimization that preserves update-then-base directory order and the per-bundle size error, and returns `None` on a read error so the caller can use the exact path. Row generation (about 1.0 s) is now the largest phase, but this task optimized the measured bottleneck shared by both commands first as required; a future measured task can target row generation. `PROMILIAEN_JOBS` is a support and test override, not a hidden heuristic, and invalid values fall back to automatic selection.
+      **Verified:** `codec::tests::every_worker_count_recovers_the_same_mask` compares 1, 2, 3, 4, and 8 workers; the `concurrency` unit tests cover one CPU, unknown CPU capacity, a low memory budget, a small job, multiple workers, and an explicit request bounded by the work; package tests cover the pack listing, an absent pack, and a shortened pack. New `tests/perf_workers_cli.rs` runs Extract and Update with `PROMILIAEN_JOBS=1`, `PROMILIAEN_JOBS=4`, and `PROMILIAEN_MEMORY_MB=1` on the same fixture and asserts byte-identical catalogs and equal update counts, while the logs show the chosen workers and the low-budget fallback. On the T-026 workload the warm medians fell from 4.216 s to 2.399 s for Extract (43% faster) and from 4.999 s to 3.238 s for Update (35% faster), with peak working sets of 466.5 MiB and 583.2 MiB (unchanged within noise); codec recovery fell from 1.63 s to 0.63 s and candidate scanning from 0.85 s to 0.03 s. Serial and automatic runs both produce SHA-256 `cd76db8e…` for Extract and Update on that workload. `scripts/stage.ps1` rebuilt both release binaries together at `dist/PromiliaEN-Windows-x64/PromiliaEN-GUI.exe` and `dist/PromiliaEN-Windows-x64/promiliaen.exe`. The full `scripts/check.ps1` passes with 189 unit tests and every integration and optional local test.
+
 ## Blocked
 
 (none)
@@ -142,3 +143,23 @@ and the full desktop workflow; the staged build is under
 `dist/PromiliaEN-Windows-x64/` with distinct executables. Launching the game and
 seeing the translation in game remain a manual check on the user's installation,
 because this session did not write to the live game or start its launcher.
+
+The next session completed T-022, T-023, T-028, T-024, T-025, T-026, and T-027;
+the queue is empty and nothing is blocked. The patcher now refuses a catalog
+with no translations and cannot leave an empty backup manifest; it retires a
+clean zero-file record from an older release under the lock while preserving
+malformed records, payloads, and other installations; it reports an
+**Already patched** / interrupted / changed / unrecorded status in Step 3 and
+rechecks under the lock before writing; it writes timestamped session logs for
+both entry points and shows a bounded, scrollable copyable view above Launch
+Game. The measured archive phase was optimized with a bounded codec worker pool
+and a single pack listing per package: on the staged revision 3283940 workload,
+Extract fell from 4.216 s to 2.399 s and Update from 4.999 s to 3.238 s, with
+serial and automatic runs byte-identical (SHA-256 `cd76db8e…`). The full
+`scripts/check.ps1` passes with 189 unit tests plus every integration and
+optional local test, and `scripts/stage.ps1` rebuilt both binaries under
+`dist/PromiliaEN-Windows-x64/`. Launching the game and seeing the translation in
+game remain manual checks on the live installation, as do the tests that need
+the local game or golden captures; this session never wrote to the live game.
+Row generation is now the largest extraction phase (~1.0 s) and is the next
+measurement candidate rather than a guess.

@@ -11,6 +11,7 @@ pub mod bundle;
 pub mod carry;
 pub mod catalog;
 pub mod codec;
+pub mod concurrency;
 pub mod config;
 pub mod diag;
 pub mod extract;

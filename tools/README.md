@@ -105,9 +105,15 @@ minimal CSV quoting and a different static UI/startup order, so compare parsed
 rows rather than bytes. The phase log from a run splits Rust Extract into
 codec recovery 1.63 s, row generation about 1.0 s, candidate scanning 0.85 s,
 CSV render/write 0.27 s, decode 0.20 s, and archive reads 0.13 s. Codec
-recovery is the first bottleneck shared by Extract and Update. The measurement
-script and raw results from the session are under the git-ignored
-`tmp/measure/`.
+recovery is the first bottleneck shared by Extract and Update.
+
+After T-027, the same workload measures Rust Extract 2.399 s and Update
+3.238 s (warm medians) with the same peak working sets; serial
+(`PROMILIAEN_JOBS=1`) and automatic runs produce the same SHA-256. The codec
+histogram chunks now run on a bounded pool (0.63 s at six workers) and pack
+existence is listed once per package (scan 0.03 s). Row generation (about
+1.0 s) is the largest phase that remains serial. The measurement script and
+raw results from the session are under the git-ignored `tmp/measure/`.
 
 ## Sample catalog
 
