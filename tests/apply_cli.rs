@@ -209,6 +209,65 @@ fn applies_and_restores_a_synthetic_patch() {
 }
 
 #[test]
+fn a_build_stages_the_packs_it_discovered_not_fixed_names() {
+    let temp = TempDir::new().expect("temp directory");
+    let game_root = common::build_synthetic_game(&temp.path().join("Game"));
+    let build_dir = temp.path().join("build");
+
+    let build = apply::build(&game_root, &catalog_rows(), None, &build_dir).expect("build patch");
+    let packs = build
+        .files
+        .iter()
+        .map(|file| file.relative.to_string_lossy().into_owned())
+        .filter(|relative| relative.ends_with(".r"))
+        .collect::<Vec<_>>();
+
+    assert!(
+        packs
+            .iter()
+            .any(|relative| relative.ends_with(common::POOL_PACK)),
+        "the discovered pool pack was staged: {packs:?}"
+    );
+    assert!(
+        packs
+            .iter()
+            .any(|relative| relative.ends_with(common::TABLE_PACK)),
+        "the discovered table pack was staged: {packs:?}"
+    );
+}
+
+#[test]
+fn a_missing_pool_reports_discovery_instead_of_a_fixed_name() {
+    let temp = TempDir::new().expect("temp directory");
+    let game_root = common::build_synthetic_game(&temp.path().join("Game"));
+    fs::remove_file(
+        game_root
+            .join("AzurPromiliaJP_Data")
+            .join(".res/raw_base_package/BundleFiles")
+            .join(common::POOL_PACK),
+    )
+    .expect("remove the pool pack");
+
+    let error = apply::build(
+        &game_root,
+        &catalog_rows(),
+        None,
+        &temp.path().join("build"),
+    )
+    .expect_err("no pool archive");
+
+    let message = error.to_string();
+    assert!(
+        message.contains("no verified VString pool and Japanese table pair"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("heqmts9lcjdvbupu0x2wpg.r"),
+        "the old fixed name is not part of the failure: {message}"
+    );
+}
+
+#[test]
 fn recovers_from_an_interrupted_install() {
     let temp = TempDir::new().expect("temp directory");
     let game_root = common::build_synthetic_game(&temp.path().join("Game"));

@@ -54,8 +54,62 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
     };
     diag::info("extract", "startup", "reading resources.assets");
     let startup_csv = read_startup_csv(&data_dir)?;
+    let pair = locate_archives(&data_dir)?;
+    let pool_reader = Pool::parse(&pair.pool.payload).map_err(GameError::Pool)?;
+    let table_reader = LanguageTables::parse(&pair.table.payload).map_err(GameError::Table)?;
+    let (mut rows, mut stats) = extract::extract_rows(&table_reader, &pool_reader, &startup_csv)
+        .map_err(GameError::Extract)?;
+    if let Some(key) = &key {
+        diag::info(
+            "extract",
+            "static_ui",
+            "reading the Japanese static UI table",
+        );
+        let ui = static_ui::read_installed(&data_dir, key).map_err(GameError::StaticUi)?;
+        let static_rows = ui.catalog_rows();
+        stats.static_ui = static_rows.len();
+        rows.extend(static_rows);
+    }
+    diag::info("extract", "done", &format!("{stats}"));
+    Ok(Extraction { rows, stats })
+}
+
+/// A wrapped raw-package archive selected by content.
+pub(crate) struct LocatedArchive {
+    /// Package that declares the archive.
+    pub package: Package,
+    /// Bundle range inside the package.
+    pub bundle: BundleEntry,
+    /// Layer that supplied the manifest.
+    pub layer: PackageLayer,
+    /// Revision of the selected manifest.
+    pub revision: u64,
+    /// Codec recovered for the archive's header group.
+    pub codec: Codec,
+    /// Wrapped archive bytes.
+    pub bytes: Vec<u8>,
+    /// Decoded archive payload.
+    pub payload: Vec<u8>,
+}
+
+/// The VString pool and Japanese table archives used by one operation.
+pub(crate) struct LocatedPair {
+    /// VString pool archive.
+    pub pool: LocatedArchive,
+    /// Japanese language-table archive.
+    pub table: LocatedArchive,
+}
+
+/// Find the VString pool and Japanese table archives in an installation.
+///
+/// Raw pack names change with every game build, so the pair is discovered by
+/// content: decode each wrapped archive in a header group, keep the pool whose
+/// index 1 is the VString identity and tables whose index has a Japanese
+/// language, then pair them by layer and revision. Extraction and apply share
+/// this selection so both read the same archives.
+pub(crate) fn locate_archives(data_dir: &Path) -> Result<LocatedPair, GameError> {
     diag::info("extract", "scan", "collecting wrapped archives");
-    let candidates = collect_candidates(&data_dir)?;
+    let candidates = collect_candidates(data_dir)?;
     if candidates.is_empty() {
         return Err(GameError::NoWrappedArchives {
             data_dir: data_dir.to_path_buf(),
@@ -91,8 +145,9 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
             ),
         );
         let mut archives = Vec::with_capacity(group.candidates.len());
+        let candidate_count = group.candidates.len();
         let load_started = std::time::Instant::now();
-        for (index, candidate) in group.candidates.iter().enumerate() {
+        for (index, candidate) in group.candidates.into_iter().enumerate() {
             if index > 0 && index % 200 == 0 {
                 diag::info(
                     "extract",
@@ -100,11 +155,12 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
                     &format!(
                         "group {} archives {index}/{} read",
                         group_index + 1,
-                        group.candidates.len()
+                        candidate_count
                     ),
                 );
             }
-            archives.push(candidate.load()?);
+            let bytes = candidate.load()?;
+            archives.push((candidate, bytes));
         }
         diag::info(
             "extract",
@@ -115,7 +171,10 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
                 load_started.elapsed().as_secs_f64()
             ),
         );
-        let references = archives.iter().map(Vec::as_slice).collect::<Vec<&[u8]>>();
+        let references = archives
+            .iter()
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect::<Vec<&[u8]>>();
         let codec_started = std::time::Instant::now();
         let codec = match Codec::recover_with(&references, workers.workers) {
             Ok(codec) => {
@@ -138,17 +197,21 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
 
         let mut pools = Vec::new();
         let mut tables = Vec::new();
-        for (candidate, archive) in group.candidates.iter().zip(&archives) {
-            let Ok(payload) = codec.decode(archive) else {
+        for (candidate, bytes) in archives {
+            let Ok(payload) = codec.decode(&bytes) else {
                 continue;
             };
             match candidate.kind {
                 CandidateKind::Pool => {
                     if let Ok(pool) = Pool::parse(&payload) {
                         if pool.text(1).is_ok_and(|identity| identity == POOL_IDENTITY) {
-                            pools.push(FoundPool {
+                            pools.push(LocatedArchive {
+                                package: candidate.package,
+                                bundle: candidate.bundle,
                                 layer: candidate.layer,
                                 revision: candidate.revision,
+                                codec: codec.clone(),
+                                bytes,
                                 payload,
                             });
                         }
@@ -157,9 +220,13 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
                 CandidateKind::Tables => {
                     if let Ok(tables_reader) = LanguageTables::parse(&payload) {
                         if tables_reader.japanese().is_ok() {
-                            tables.push(FoundTable {
+                            tables.push(LocatedArchive {
+                                package: candidate.package,
+                                bundle: candidate.bundle,
                                 layer: candidate.layer,
                                 revision: candidate.revision,
+                                codec: codec.clone(),
+                                bytes,
                                 payload,
                             });
                         }
@@ -177,10 +244,10 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
             ),
         );
 
-        for pool in &pools {
-            let Some(table) = tables
+        for pool in pools {
+            let Some(index) = tables
                 .iter()
-                .find(|table| table.layer == pool.layer && table.revision == pool.revision)
+                .position(|table| table.layer == pool.layer && table.revision == pool.revision)
             else {
                 continue;
             };
@@ -192,24 +259,10 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
                     pool.layer, pool.revision
                 ),
             );
-            let pool_reader = Pool::parse(&pool.payload).map_err(GameError::Pool)?;
-            let table_reader = LanguageTables::parse(&table.payload).map_err(GameError::Table)?;
-            let (mut rows, mut stats) =
-                extract::extract_rows(&table_reader, &pool_reader, &startup_csv)
-                    .map_err(GameError::Extract)?;
-            if let Some(key) = &key {
-                diag::info(
-                    "extract",
-                    "static_ui",
-                    "reading the Japanese static UI table",
-                );
-                let ui = static_ui::read_installed(&data_dir, key).map_err(GameError::StaticUi)?;
-                let static_rows = ui.catalog_rows();
-                stats.static_ui = static_rows.len();
-                rows.extend(static_rows);
-            }
-            diag::info("extract", "done", &format!("{stats}"));
-            return Ok(Extraction { rows, stats });
+            return Ok(LocatedPair {
+                pool,
+                table: tables.swap_remove(index),
+            });
         }
     }
 
@@ -217,18 +270,6 @@ pub fn extract_installation(game_root: &Path) -> Result<Extraction, GameError> {
         Some(error) => Err(GameError::Codec(error)),
         None => Err(GameError::NoPoolAndTable),
     }
-}
-
-struct FoundPool {
-    layer: PackageLayer,
-    revision: u64,
-    payload: Vec<u8>,
-}
-
-struct FoundTable {
-    layer: PackageLayer,
-    revision: u64,
-    payload: Vec<u8>,
 }
 
 fn read_startup_csv(data_dir: &Path) -> Result<Vec<u8>, GameError> {

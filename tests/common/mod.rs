@@ -26,6 +26,12 @@ pub const STARTUP_ROWS: [(&str, &str); 1] = [("start", "ゲームを開始")];
 /// Complete startup CSV, including a BOM and CRLF endings.
 pub const STARTUP_CSV: &str = "\u{feff}key,jp,en\r\nstart,ゲームを開始,Start\r\n";
 
+/// Pack file names for the fixture. Real raw pack names are randomized by the
+/// build, so these deliberately match no game revision and prove that install
+/// discovers the pool and table by content.
+pub const POOL_PACK: &str = "q7m2x9z1pk3v8n5rt4wcya.r";
+pub const TABLE_PACK: &str = "w3f8kbn6uz2ec9v1mq7pxa.r";
+
 /// Build the installation and return its game root.
 pub fn build_synthetic_game(root: &Path) -> PathBuf {
     let data = root.join("AzurPromiliaJP_Data");
@@ -39,18 +45,12 @@ pub fn build_synthetic_game(root: &Path) -> PathBuf {
     let table_payload = table_payload();
     let table_archive = wrap(&table_payload);
 
-    write_package(
-        &data,
-        "raw_base_package",
-        "1",
-        "heqmts9lcjdvbupu0x2wpg.r",
-        &pool_archive,
-    );
+    write_package(&data, "raw_base_package", "1", POOL_PACK, &pool_archive);
     write_package(
         &data,
         "raw_streaming_package",
         "1",
-        "5g1m5b4sbqlfalcxoaquw.r",
+        TABLE_PACK,
         &table_archive,
     );
     fs::write(data.join("resources.assets"), startup_asset(STARTUP_CSV))

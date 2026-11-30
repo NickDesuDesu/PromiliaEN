@@ -23,17 +23,13 @@ use crate::catalog::{Row, RowKind, is_translated, source_hash};
 use crate::codec::{Codec, CodecError, WRAPPED_HEADER_SIZE};
 use crate::config::GAME_DATA_DIR;
 use crate::diag;
-use crate::package::{Manifest, Package, PackageError};
+use crate::game::{self, GameError, LocatedArchive};
+use crate::package::{Manifest, PackageError};
 use crate::pool::{Pool, PoolError};
 use crate::static_ui::{self, StaticUiError};
 use crate::tables::{LanguageTables, TableError};
 use crate::unity::{self, UnityError};
 use crate::unitycn::UnityKey;
-
-const POOL_PACKAGE: &str = "raw_base_package";
-const TABLE_PACKAGE: &str = "raw_streaming_package";
-const POOL_PACK: &str = "heqmts9lcjdvbupu0x2wpg.r";
-const TABLE_PACK: &str = "5g1m5b4sbqlfalcxoaquw.r";
 
 /// One patched file to stage or install, relative to the game root.
 #[derive(Debug)]
@@ -182,18 +178,11 @@ fn build_gameplay(
     data_dir: &Path,
     rows: &[Row],
 ) -> Result<(Vec<PlannedFile>, Vec<PlannedFile>, usize), ApplyError> {
-    let pool_archive = locate_pack(data_dir, POOL_PACKAGE, POOL_PACK)?;
-    let table_archive = locate_pack(data_dir, TABLE_PACKAGE, TABLE_PACK)?;
-    let pool_codec = recover(&pool_archive.bytes)?;
-    let table_codec = recover(&table_archive.bytes)?;
-    let pool_payload = pool_codec
-        .decode(&pool_archive.bytes)
-        .map_err(ApplyError::Codec)?;
-    let table_payload = table_codec
-        .decode(&table_archive.bytes)
-        .map_err(ApplyError::Codec)?;
-    let pool = Pool::parse(&pool_payload).map_err(ApplyError::Pool)?;
-    let tables = LanguageTables::parse(&table_payload).map_err(ApplyError::Table)?;
+    let pair = game::locate_archives(data_dir).map_err(ApplyError::Game)?;
+    let pool_archive = archive_from_located(pair.pool)?;
+    let table_archive = archive_from_located(pair.table)?;
+    let pool = Pool::parse(&pool_archive.payload).map_err(ApplyError::Pool)?;
+    let tables = LanguageTables::parse(&table_archive.payload).map_err(ApplyError::Table)?;
 
     let wanted = rows
         .iter()
@@ -233,8 +222,8 @@ fn build_gameplay(
     }
 
     let additions = unique_texts(&cells);
-    let (new_pool, keys) = extend_pool(&pool_payload, &additions)?;
-    let mut new_table = table_payload.clone();
+    let (new_pool, keys) = extend_pool(&pool_archive.payload, &additions)?;
+    let mut new_table = table_archive.payload.clone();
     for (offset, translation) in &cells {
         let key = keys[additions
             .iter()
@@ -244,10 +233,12 @@ fn build_gameplay(
     }
     verify_gameplay(&new_pool, &new_table, &cells, &additions, &keys)?;
 
-    let new_pool_archive = pool_codec
+    let new_pool_archive = pool_archive
+        .codec
         .encode(&pool_archive.bytes[..WRAPPED_HEADER_SIZE], &new_pool)
         .map_err(ApplyError::Codec)?;
-    let new_table_archive = table_codec
+    let new_table_archive = table_archive
+        .codec
         .encode(&table_archive.bytes[..WRAPPED_HEADER_SIZE], &new_table)
         .map_err(ApplyError::Codec)?;
     let pool_files = staged_archive(game_root, &pool_archive, &new_pool_archive)?;
@@ -539,57 +530,34 @@ struct Archive {
     hash_path: PathBuf,
     pack_path: PathBuf,
     bundle_index: usize,
+    codec: Codec,
     bytes: Vec<u8>,
+    payload: Vec<u8>,
 }
 
-fn locate_pack(
-    data_dir: &Path,
-    package_name: &str,
-    pack_name: &str,
-) -> Result<Archive, ApplyError> {
-    let packages = Package::layers(data_dir, package_name).map_err(ApplyError::Package)?;
-    for package in packages {
-        let manifest_bytes =
-            fs::read(package.manifest_path()).map_err(|source| ApplyError::Io {
-                path: package.manifest_path().to_path_buf(),
-                source,
-            })?;
-        let manifest = Manifest::parse(&manifest_bytes).map_err(ApplyError::Package)?;
-        let Some(pack) = manifest.find_pack(pack_name) else {
-            continue;
-        };
-        let Some(bundle) = manifest
-            .bundles_in_pack(pack.index() as u32)
-            .next()
-            .copied()
-        else {
-            continue;
-        };
-        let pack_path = package
-            .bundle_path(&manifest, &bundle)
-            .map_err(ApplyError::Package)?;
-        let bytes = fs::read(&pack_path).map_err(|source| ApplyError::Io {
-            path: pack_path.clone(),
-            source,
-        })?;
-        return Ok(Archive {
-            manifest_path: package.manifest_path().to_path_buf(),
-            hash_path: package.manifest_path().with_extension("hash"),
-            manifest,
-            manifest_bytes,
-            pack_path,
-            bundle_index: bundle.index(),
-            bytes,
-        });
-    }
-    Err(ApplyError::MissingArchive {
-        package: package_name.to_owned(),
-        pack: pack_name.to_owned(),
+/// Complete the package metadata for an archive found by content.
+fn archive_from_located(located: LocatedArchive) -> Result<Archive, ApplyError> {
+    let manifest_path = located.package.manifest_path().to_path_buf();
+    let manifest_bytes = fs::read(&manifest_path).map_err(|source| ApplyError::Io {
+        path: manifest_path.clone(),
+        source,
+    })?;
+    let manifest = Manifest::parse(&manifest_bytes).map_err(ApplyError::Package)?;
+    let pack_path = located
+        .package
+        .bundle_path(&manifest, &located.bundle)
+        .map_err(ApplyError::Package)?;
+    Ok(Archive {
+        manifest,
+        manifest_bytes,
+        hash_path: manifest_path.with_extension("hash"),
+        manifest_path,
+        pack_path,
+        bundle_index: located.bundle.index(),
+        codec: located.codec,
+        bytes: located.bytes,
+        payload: located.payload,
     })
-}
-
-fn recover(archive: &[u8]) -> Result<Codec, ApplyError> {
-    Codec::recover(&[archive]).map_err(ApplyError::Codec)
 }
 
 fn extend_pool(payload: &[u8], additions: &[String]) -> Result<(Vec<u8>, Vec<u32>), ApplyError> {
@@ -778,8 +746,8 @@ pub enum ApplyError {
     Backup(BackupError),
     /// A file could not be read or written.
     Io { path: PathBuf, source: io::Error },
-    /// The active raw package or pack is missing.
-    MissingArchive { package: String, pack: String },
+    /// The raw gameplay archives could not be found or read.
+    Game(GameError),
     /// The package layout is not supported for writing.
     UnsupportedLayout { detail: String },
     /// A catalog row no longer matches the current source.
@@ -813,10 +781,7 @@ impl fmt::Display for ApplyError {
             Self::StaticUi(error) => write!(formatter, "{error}"),
             Self::Backup(error) => write!(formatter, "{error}"),
             Self::Io { path, source } => write!(formatter, "could not use {}: {source}", path.display()),
-            Self::MissingArchive { package, pack } => write!(
-                formatter,
-                "could not find {pack} in the {package} package; the game build is unsupported"
-            ),
+            Self::Game(error) => write!(formatter, "{error}"),
             Self::UnsupportedLayout { detail } => write!(formatter, "unsupported layout: {detail}"),
             Self::StaleSource { key } => write!(
                 formatter,
@@ -859,6 +824,7 @@ impl error::Error for ApplyError {
             Self::Unity(error) => Some(error),
             Self::StaticUi(error) => Some(error),
             Self::Backup(error) => Some(error),
+            Self::Game(error) => Some(error),
             Self::Io { source, .. } => Some(source),
             _ => None,
         }

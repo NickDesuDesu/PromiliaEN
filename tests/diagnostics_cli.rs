@@ -138,7 +138,8 @@ fn a_damaged_archive_names_the_file_and_the_cause() {
     let state = temp.path().join("state");
     let pack = game
         .join("AzurPromiliaJP_Data")
-        .join(".res/raw_streaming_package/BundleFiles/5g1m5b4sbqlfalcxoaquw.r");
+        .join(".res/raw_streaming_package/BundleFiles")
+        .join(common::TABLE_PACK);
     let mut bytes = fs::read(&pack).expect("read the pack");
     let middle = bytes.len() / 2;
     bytes[middle] ^= 0xff;
@@ -161,7 +162,7 @@ fn a_damaged_archive_names_the_file_and_the_cause() {
         "the last package is named: {text}"
     );
     assert!(
-        text.contains("5g1m5b4sbqlfalcxoaquw.r"),
+        text.contains(common::TABLE_PACK),
         "the failing file is named: {text}"
     );
     assert!(text.contains("checksum"), "the cause is named: {text}");
